@@ -11,11 +11,11 @@ import (
 )
 
 type Metric struct {
-	URL           string
-	TotalRequests int
-	AvgLatency    float64
-	P95Latency    float64
-	RPS           float64
+	URL           string  `json:"url"`
+	TotalRequests int     `json:"total_requests"`
+	AvgLatency    float64 `json:"avg_latency"`
+	P95Latency    float64 `json:"p95_latency"`
+	RPS           float64 `json:"rps"`
 }
 
 var ctx = context.Background()
@@ -75,6 +75,7 @@ func main() {
 }
 
 func saveMetric(m Metric) {
+	fmt.Printf("INSERTING: %+v\n", m) // 🔥 ADD THIS
 
 	query := `
 	INSERT INTO test_results (url, total_requests, avg_latency, p95_latency, rps)

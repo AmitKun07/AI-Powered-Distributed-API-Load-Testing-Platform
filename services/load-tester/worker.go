@@ -27,25 +27,23 @@ type Metric struct {
 
 var ctx = context.Background()
 
-// Kafka consumer for load test jobs
+// Kafka consumer (jobs)
 var reader = kafka.NewReader(kafka.ReaderConfig{
 	Brokers: []string{"kafka:9092"},
 	Topic:   "loadtest-jobs",
 	GroupID: "workers",
 })
 
-// Kafka producer for metrics
+// Kafka producer (metrics)
 var metricsWriter = kafka.NewWriter(kafka.WriterConfig{
 	Brokers: []string{"kafka:9092"},
 	Topic:   "metrics",
 })
 
 func main() {
-
 	fmt.Println("Worker started")
 
 	for {
-
 		msg, err := reader.ReadMessage(ctx)
 		if err != nil {
 			fmt.Println("Kafka read error:", err)
@@ -53,7 +51,6 @@ func main() {
 		}
 
 		var job TestRequest
-
 		err = json.Unmarshal(msg.Value, &job)
 		if err != nil {
 			fmt.Println("JSON error:", err)
@@ -73,17 +70,18 @@ func runLoadTest(job TestRequest) {
 
 	startTime := time.Now()
 
-	// Start goroutines
+	// Start workers
 	for w := 0; w < job.Concurrency; w++ {
 		go worker(job.URL, jobs, results)
 	}
 
+	// Send jobs
 	for i := 0; i < job.Requests; i++ {
 		jobs <- i
 	}
-
 	close(jobs)
 
+	// Collect results
 	var durations []time.Duration
 
 	for i := 0; i < job.Requests; i++ {
@@ -97,14 +95,25 @@ func runLoadTest(job TestRequest) {
 }
 
 func worker(url string, jobs <-chan int, results chan<- time.Duration) {
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+	}
 
 	for range jobs {
 
 		start := time.Now()
 
-		resp, err := http.Get(url)
+		resp, err := client.Get(url)
 
 		if err != nil {
+			fmt.Println("Request error:", err)
+			results <- 0
+			continue
+		}
+
+		if resp.StatusCode != 200 {
+			fmt.Println("Non-200 status:", resp.StatusCode)
+			resp.Body.Close()
 			results <- 0
 			continue
 		}
@@ -112,7 +121,6 @@ func worker(url string, jobs <-chan int, results chan<- time.Duration) {
 		resp.Body.Close()
 
 		duration := time.Since(start)
-
 		results <- duration
 	}
 }
@@ -121,25 +129,39 @@ func calculateMetrics(url string, durations []time.Duration, totalTime time.Dura
 
 	var totalLatency time.Duration
 	var successRequests int
+	var validDurations []time.Duration
 
 	for _, d := range durations {
-
 		if d > 0 {
 			totalLatency += d
 			successRequests++
+			validDurations = append(validDurations, d)
 		}
 	}
 
-	avgLatency := totalLatency / time.Duration(successRequests)
-
 	rps := float64(len(durations)) / totalTime.Seconds()
 
-	sort.Slice(durations, func(i, j int) bool {
-		return durations[i] < durations[j]
+	// 🚨 HANDLE ZERO SUCCESS
+	if successRequests == 0 {
+		fmt.Println("All requests failed ❌")
+		sendMetrics(url, 0, 0, 0, rps)
+		return
+	}
+
+	// ✅ Average latency
+	avgLatency := totalLatency / time.Duration(successRequests)
+
+	// ✅ P95 latency (only valid durations)
+	sort.Slice(validDurations, func(i, j int) bool {
+		return validDurations[i] < validDurations[j]
 	})
 
-	p95Index := int(float64(len(durations)) * 0.95)
-	p95Latency := durations[p95Index]
+	p95Index := int(float64(len(validDurations)) * 0.95)
+	if p95Index >= len(validDurations) {
+		p95Index = len(validDurations) - 1
+	}
+
+	p95Latency := validDurations[p95Index]
 
 	fmt.Println("\n------ Load Test Results ------")
 	fmt.Println("Total Requests:", len(durations))
@@ -149,7 +171,13 @@ func calculateMetrics(url string, durations []time.Duration, totalTime time.Dura
 	fmt.Println("Requests/sec:", rps)
 	fmt.Println("--------------------------------\n")
 
-	sendMetrics(url, len(durations), avgLatency.Seconds(), p95Latency.Seconds(), rps)
+	sendMetrics(
+		url,
+		successRequests,
+		avgLatency.Seconds(),
+		p95Latency.Seconds(),
+		rps,
+	)
 }
 
 func sendMetrics(url string, totalRequests int, avg float64, p95 float64, rps float64) {
@@ -173,5 +201,6 @@ func sendMetrics(url string, totalRequests int, avg float64, p95 float64, rps fl
 		return
 	}
 
-	fmt.Println("Metrics sent to Kafka")
+	fmt.Println("Metrics sent to Kafka ✅")
+	fmt.Println("SENDING:", string(data))
 }
