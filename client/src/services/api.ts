@@ -2,6 +2,15 @@
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL;
 
+export interface TestResult {
+  id: number;
+  url: string;
+  total_requests: number;
+  avg_latency: number;
+  p95_latency: number;
+  rps: number;
+}
+
 export const testAPI = async (data: {
   url: string;
   requests: number;

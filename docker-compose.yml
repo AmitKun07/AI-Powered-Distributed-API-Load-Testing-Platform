@@ -7,6 +7,8 @@ services:
     container_name: redis_container
     ports:
       - "6379:6379"
+    networks:
+      - app-network
 
   postgres:
     image: postgres:latest
@@ -17,6 +19,35 @@ services:
       POSTGRES_DB: loadtest
     ports:
       - "5432:5432"
+    networks:
+      - app-network
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+    ports:
+      - "2181:2181"
+    networks:
+      - app-network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    networks:
+      - app-network
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+
+      
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
 
   gateway:
     build: ./services/api-gateway
@@ -26,20 +57,26 @@ services:
       - redis
       - postgres
       - kafka
+    networks:
+      - app-network
 
   worker:
     build: ./services/load-tester
     depends_on:
       - kafka
       - postgres
-    environment:
-      DB_URL: host=postgres port=5432 user=admin password=admin dbname=loadtest sslmode=disable
+    restart: always
+    networks:
+      - app-network
 
   metrics-processor:
     build: ./services/metrics-processor
     depends_on:
       - kafka
       - postgres
+    restart: always
+    networks:
+      - app-network
 
   ai-analyzer:
     build: ./services/ai-analyzer
@@ -47,25 +84,8 @@ services:
       - "5000:5000"
     depends_on:
       - postgres
-
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.5.0
-    environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-    ports:
-      - "2181:2181"
-
-  kafka:
-    image: confluentinc/cp-kafka:7.5.0
-    depends_on:
-      - zookeeper
-    ports:
-      - "9092:9092"
-    environment:
-      KAFKA_BROKER_ID: 1
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    networks:
+      - app-network
 
   prometheus:
     image: prom/prometheus
@@ -73,8 +93,17 @@ services:
       - "9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    networks:
+      - app-network
 
   grafana:
     image: grafana/grafana
     ports:
       - "3000:3000"
+    networks:
+      - app-network
+
+# ✅ EXPLICIT NETWORK (CRITICAL)
+networks:
+  app-network:
+    driver: bridge
