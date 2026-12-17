@@ -2,149 +2,166 @@ package main
 
 import (
 	"context"
-	"database/sql"
-	"encoding/json"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/gin-gonic/gin"
-	_ "github.com/lib/pq"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/cors"
 	"github.com/segmentio/kafka-go"
-	"net/http"
+
+	"shared/cache"
+	"shared/config"
+	"shared/db"
+	"shared/logging"
+	"shared/observability"
+	"shared/validate"
 )
-
-var requestsTotal = prometheus.NewCounter(
-	prometheus.CounterOpts{
-		Name: "gateway_requests_total",
-		Help: "Total number of API requests",
-	},
-)
-
-var writer = kafka.NewWriter(kafka.WriterConfig{
-	Brokers: []string{"kafka:9092"},
-	Topic:   "loadtest-jobs",
-})
-
-type TestRequest struct {
-	URL         string `json:"url"`
-	Requests    int    `json:"requests"`
-	Concurrency int    `json:"concurrency"`
-}
-
-var ctx = context.Background()
-
-var db *sql.DB
-
-func initDB() {
-
-	connStr := "host=postgres port=5432 user=admin password=admin dbname=loadtest sslmode=disable"
-
-	var err error
-
-	db, err = sql.Open("postgres", connStr)
-
-	if err != nil {
-		panic(err)
-	}
-
-	err = db.Ping()
-
-	if err != nil {
-		panic(err)
-	}
-}
 
 func main() {
-	router := gin.Default()
+	cfg, err := config.Load("api-gateway")
+	if err != nil {
+		log := logging.New("api-gateway", "error")
+		log.Error("configuration error", "error", err.Error())
+		os.Exit(1)
+	}
 
-	prometheus.MustRegister(requestsTotal)
-	initDB()
+	log := logging.New("api-gateway", cfg.LogLevel)
+	log.Info("starting api-gateway",
+		"port", cfg.ServerPort,
+		"database", cfg.RedactedDatabaseURL(),
+		"kafka_brokers", cfg.KafkaBrokers,
+		"allow_private_targets", cfg.AllowPrivateTargets,
+	)
 
-	router.POST("/test", startTest)
-	router.GET("/results", getResults)
-	router.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
-	// ✅ Wrap Gin router with CORS
-	c := cors.New(cors.Options{
-		AllowedOrigins:   []string{"http://localhost:5173"},
-		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Content-Type"},
+	pgDB, err := db.Connect(rootCtx, cfg.DatabaseURL, db.DefaultConnectOptions(), log)
+	if err != nil {
+		log.Error("failed to connect to postgres", "error", err.Error())
+		os.Exit(1)
+	}
+	defer pgDB.Close()
+
+	if err := db.RunMigrations(rootCtx, pgDB, log); err != nil {
+		log.Error("failed to run database migrations", "error", err.Error())
+		os.Exit(1)
+	}
+
+	redisClient, err := cache.NewClient(rootCtx, cfg.RedisURL, log)
+	if err != nil {
+		log.Warn("redis disabled due to configuration error", "error", err.Error())
+	} else {
+		defer redisClient.Close()
+	}
+
+	kafkaWriter := &kafka.Writer{
+		Addr:         kafka.TCP(cfg.KafkaBrokers...),
+		Topic:        cfg.KafkaJobsTopic,
+		Balancer:     &kafka.LeastBytes{},
+		RequiredAcks: kafka.RequireAll,
+		BatchTimeout: 10 * time.Millisecond,
+		WriteTimeout: 5 * time.Second,
+		ReadTimeout:  5 * time.Second,
+	}
+	defer kafkaWriter.Close()
+
+	store := NewStore(pgDB)
+	outbox := NewOutboxRelay(pgDB, kafkaWriter, redisClient, log)
+	go outbox.Run(rootCtx)
+
+	gwMetrics := NewGatewayMetrics(prometheus.DefaultRegisterer)
+	observability.RegisterDBAndRedisMetrics(prometheus.DefaultRegisterer, "gateway", pgDB, redisClient)
+
+	srv := &Server{
+		cfg:         cfg,
+		store:       store,
+		cache:       redisClient,
+		kafkaWriter: kafkaWriter,
+		httpClient: validate.NewSafeHTTPClient(validate.SafeClientOptions{
+			AllowPrivateTargets: cfg.AllowPrivateTargets,
+			MaxRedirects:        5,
+			RequestTimeout:      time.Duration(cfg.MaxTimeoutMs) * time.Millisecond,
+		}),
+		aiClient: &http.Client{
+			Timeout: 35 * time.Second,
+		},
+		log:     log,
+		metrics: gwMetrics,
+	}
+
+	router := buildRouter(srv)
+
+	corsHandler := cors.New(cors.Options{
+		AllowedOrigins:   cfg.FrontendOrigins,
+		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+		AllowedHeaders:   []string{"Content-Type", "Authorization", "X-Requested-With"},
 		AllowCredentials: true,
 	})
 
-	handler := c.Handler(router)
-
-	// ✅ Use http.ListenAndServe instead of router.Run
-	http.ListenAndServe(":8080", handler)
-}
-
-func startTest(c *gin.Context) {
-	requestsTotal.Inc()
-	var req TestRequest
-
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(400, gin.H{"error": "invalid request"})
-		return
+	httpServer := &http.Server{
+		Addr:              ":" + cfg.ServerPort,
+		Handler:           corsHandler.Handler(router),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      45 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
-	data, _ := json.Marshal(req)
-
-	err := writer.WriteMessages(context.Background(),
-		kafka.Message{
-			Value: data,
-		},
-	)
-
-	if err != nil {
-		c.JSON(500, gin.H{"error": "failed to queue job"})
-		return
-	}
-
-	c.JSON(200, gin.H{
-		"message": "Job added to queue",
-	})
-}
-
-func getResults(c *gin.Context) {
-
-	rows, err := db.Query(`
-	SELECT id, url, total_requests, avg_latency, p95_latency, rps
-	FROM test_results
-	ORDER BY id DESC
-	`)
-
-	if err != nil {
-		c.JSON(500, gin.H{"error": "database error"})
-		return
-	}
-
-	defer rows.Close()
-
-	var results []map[string]interface{}
-
-	for rows.Next() {
-
-		var id int
-		var url string
-		var totalRequests int
-		var avgLatency float64
-		var p95Latency float64
-		var rps float64
-
-		rows.Scan(&id, &url, &totalRequests, &avgLatency, &p95Latency, &rps)
-
-		result := map[string]interface{}{
-			"id":             id,
-			"url":            url,
-			"total_requests": totalRequests,
-			"avg_latency":    avgLatency,
-			"p95_latency":    p95Latency,
-			"rps":            rps,
+	go func() {
+		log.Info("api-gateway listening", "addr", httpServer.Addr)
+		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Error("http server failed", "error", err.Error())
+			stop()
 		}
+	}()
 
-		results = append(results, result)
+	<-rootCtx.Done()
+	log.Info("shutting down api-gateway")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		log.Error("graceful shutdown failed", "error", err.Error())
+	}
+}
+
+func buildRouter(srv *Server) *gin.Engine {
+	gin.SetMode(gin.ReleaseMode)
+	router := gin.New()
+	router.Use(gin.Recovery())
+	router.Use(srv.MetricsMiddleware())
+
+	router.GET("/live", srv.Live)
+	router.GET("/healthz", srv.Live)
+	router.GET("/health", srv.Health)
+	router.GET("/ready", srv.Ready)
+	router.GET("/metrics", gin.WrapH(promhttp.Handler()))
+
+	// Backward-compatible legacy routes
+	router.POST("/test", srv.CreateTest)
+	router.GET("/results", srv.GetLegacyResults)
+
+	v1 := router.Group("/api/v1")
+	{
+		v1.POST("/tests", srv.CreateTest)
+		v1.GET("/tests", srv.ListTests)
+		v1.GET("/tests/:id", srv.GetTest)
+		v1.GET("/tests/:id/status", srv.GetTestStatus)
+		v1.GET("/tests/:id/results", srv.GetTestResults)
+		v1.POST("/tests/:id/cancel", srv.CancelTest)
+
+		v1.GET("/summary", srv.GetSummary)
+		v1.GET("/config", srv.GetConfig)
+		v1.POST("/request", srv.ExecuteWorkspaceRequest)
+
+		v1.POST("/analyze/:test_id", srv.ProxyAnalyze)
+		v1.GET("/analyze/:test_id", srv.ProxyAnalyze)
 	}
 
-	c.JSON(200, results)
+	return router
 }
