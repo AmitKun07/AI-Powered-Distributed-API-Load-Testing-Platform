@@ -15,5 +15,6 @@
               "paths": {
       "@/*": ["src/*"]
     }
-  }
+  },
+  "exclude": ["src/**/*.test.ts"]
 }

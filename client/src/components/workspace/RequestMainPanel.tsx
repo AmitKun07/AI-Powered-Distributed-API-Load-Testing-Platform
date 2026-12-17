@@ -5,10 +5,9 @@ import {
   FiChevronRight,
   FiPlus,
   FiSave,
-  FiShare2,
   FiLink,
 } from "react-icons/fi";
-import type { TestResult } from "../../services/api";
+import type { TestResultRecord, AIAnalysisResponse } from "../../types/api";
 import InputField from "../../features/load-test/components/InputField";
 import LoadTestCoralSubmit from "../../features/load-test/components/LoadTestCoralSubmit";
 import MetricsList from "../../features/load-test/components/MetricsList";
@@ -46,16 +45,16 @@ type RequestMainPanelProps = {
   postError: string | null;
   postOk: string | null;
   /* GET / results */
-  results: TestResult[];
+  results: TestResultRecord[];
   resultsLoading: boolean;
   resultsError: string | null;
   selectedResultId: number | null;
   onSelectResult: (id: number) => void;
-  selectedResult: TestResult | null;
+  selectedResult: TestResultRecord | null;
   onRefreshResults: () => void;
   rawResponseJson: string;
   /* AI */
-  insight: string | null;
+  insight: AIAnalysisResponse | null;
   insightLoading: boolean;
   insightError: string | null;
   onAnalyze: () => void;
@@ -466,10 +465,10 @@ function RequestMainPanel({
                                   {row.total_requests}
                                 </td>
                                 <td className="px-3 py-2 text-right font-mono text-zinc-500">
-                                  {row.avg_latency.toFixed(1)}
+                                  {row.average_latency_ms.toFixed(1)}
                                 </td>
                                 <td className="px-3 py-2 text-right font-mono text-zinc-500">
-                                  {row.p95_latency.toFixed(1)}
+                                  {row.p95_latency_ms.toFixed(1)}
                                 </td>
                                 <td className="px-3 py-2 text-right font-mono text-zinc-300">
                                   {row.rps.toFixed(2)}
@@ -484,10 +483,10 @@ function RequestMainPanel({
                   <div className="grid gap-4 lg:grid-cols-2">
                     <MetricsList result={selectedResult} />
                     <AIInsightPanel
-                      insight={insight}
+                      analysis={insight}
                       loading={insightLoading}
                       error={insightError}
-                      onAnalyze={onAnalyze}
+                      onAnalyze={() => onAnalyze()}
                       analyzeDisabled={selectedResultId === null}
                     />
                   </div>

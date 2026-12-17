@@ -6,7 +6,7 @@ type InputFieldProps = Omit<InputHTMLAttributes<HTMLInputElement>, "onChange"> &
   onChange?: ChangeEventHandler<HTMLInputElement>;
 };
 
-export default function InputField({ label, variant: _variant, className = "", ...props }: InputFieldProps) {
+export default function InputField({ label, className = "", ...props }: InputFieldProps) {
   return (
     <label className="flex min-w-0 flex-col gap-2 text-xs text-zinc-400">
       {label}

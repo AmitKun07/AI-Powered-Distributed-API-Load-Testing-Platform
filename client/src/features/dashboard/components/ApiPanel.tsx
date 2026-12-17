@@ -1,5 +1,5 @@
 import { useState, useRef } from "react";
-import { testAPI } from "@/services/api";
+import { createLoadTest } from "@/services/api";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -268,9 +268,9 @@ const styles: Record<string, React.CSSProperties> = {
 
 // ─── Component ────────────────────────────────────────────────────────────────
 
-export default function ApiPanel({ onTestComplete }: any) {
+export default function ApiPanel({ onTestComplete }: { onTestComplete?: () => void }) {
   const [method, setMethod] = useState<HttpMethod>("LOAD TEST");
-  const [url, setUrl] = useState("http://localhost:8080/test");
+  const [url, setUrl] = useState("https://httpbin.org/get");
   const [activeTab, setActiveTab] = useState<TabKey>("loadTestConfig");
   const [showMethodDropdown, setShowMethodDropdown] = useState(false);
   const [params, setParams] = useState<ConfigParam[]>([
@@ -308,9 +308,14 @@ const handleLoadTest = async () => {
 
     console.log("BODY:", body);
 
-    const res = await testAPI(body);
+    const res = await createLoadTest({
+      url: body.url,
+      method: method === "LOAD TEST" ? "GET" : method,
+      requests: body.requests,
+      concurrency: body.concurrency,
+    });
     onTestComplete?.();
-    console.log("RESPONSE:", res);
+    void res;
 
   } catch (err) {
     console.error("ERROR:", err);
