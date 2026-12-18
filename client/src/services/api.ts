@@ -34,15 +34,57 @@ export class ApiError extends Error {
   }
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+async function requestJson<T>(
+  path: string,
+  init?: RequestInit & { timeoutMs?: number }
+): Promise<T> {
   const url = `${BASE_URL}${path}`;
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers || {}),
-    },
-  });
+  const timeoutMs = init?.timeoutMs ?? 15000;
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort();
+  if (init?.signal) {
+    if (init.signal.aborted) {
+      controller.abort();
+    } else {
+      init.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        ...(init?.headers || {}),
+      },
+    });
+  } catch (err) {
+    clearTimeout(timer);
+    if (init?.signal) {
+      init.signal.removeEventListener("abort", onExternalAbort);
+    }
+    if (timedOut) {
+      throw new ApiError("Request timed out while waiting for server", 408);
+    }
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new ApiError("Request cancelled", 499);
+    }
+    throw new ApiError("Network error: unable to reach API gateway", 0);
+  }
+
+  clearTimeout(timer);
+  if (init?.signal) {
+    init.signal.removeEventListener("abort", onExternalAbort);
+  }
 
   const text = await res.text();
   let parsed: unknown = null;
@@ -50,6 +92,9 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     try {
       parsed = JSON.parse(text);
     } catch {
+      if (res.ok) {
+        throw new ApiError("Received invalid JSON response from server", res.status);
+      }
       parsed = null;
     }
   }
@@ -125,6 +170,7 @@ export function triggerAIAnalysis(testId: string, force = false): Promise<AIAnal
   return requestJson<AIAnalysisResponse>(`/api/v1/analyze/${encodeURIComponent(testId)}`, {
     method: "POST",
     body: JSON.stringify({ force }),
+    timeoutMs: 40000,
   });
 }
 

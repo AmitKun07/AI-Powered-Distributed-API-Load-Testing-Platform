@@ -85,20 +85,27 @@ export default function LoadTestPage() {
   const [analysisLoading, setAnalysisLoading] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
 
+  const [cancelling, setCancelling] = useState(false);
+
   const pollTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const activeTestIdRef = useRef<string | null>(null);
+  const pollInFlightRef = useRef(false);
 
   useEffect(() => {
+    mountedRef.current = true;
     getPlatformConfig()
-      .then(setConfig)
+      .then((cfg) => {
+        if (mountedRef.current) setConfig(cfg);
+      })
       .catch(() => {
         // Fallback limits shown until gateway reachable
       });
-  }, []);
-
-  useEffect(() => {
     return () => {
+      mountedRef.current = false;
       if (pollTimerRef.current !== null) {
         window.clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
       }
     };
   }, []);
@@ -108,18 +115,23 @@ export default function LoadTestPage() {
       window.clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
     }
+    pollInFlightRef.current = false;
   };
 
   const fetchCompletedData = async (testId: string) => {
     try {
       const res = await getTestResults(testId);
-      setTestResult(res);
+      if (mountedRef.current && activeTestIdRef.current === testId) {
+        setTestResult(res);
+      }
     } catch {
       // Results might not exist for failed/cancelled tests
     }
     try {
       const existingAI = await getAIAnalysis(testId);
-      setAnalysis(existingAI);
+      if (mountedRef.current && activeTestIdRef.current === testId) {
+        setAnalysis(existingAI);
+      }
     } catch {
       // Not generated yet
     }
@@ -127,10 +139,16 @@ export default function LoadTestPage() {
 
   const startPolling = (testId: string) => {
     stopPolling();
+    activeTestIdRef.current = testId;
 
     const pollOnce = async () => {
+      if (pollInFlightRef.current || !mountedRef.current || activeTestIdRef.current !== testId) {
+        return;
+      }
+      pollInFlightRef.current = true;
       try {
         const st = await getTestStatus(testId);
+        if (!mountedRef.current || activeTestIdRef.current !== testId) return;
         setLiveStatus(st);
         setPollError(null);
         if (TERMINAL_STATUSES.has(st.status)) {
@@ -138,7 +156,11 @@ export default function LoadTestPage() {
           await fetchCompletedData(testId);
         }
       } catch (err) {
-        setPollError(err instanceof Error ? err.message : "Failed polling test status");
+        if (mountedRef.current && activeTestIdRef.current === testId) {
+          setPollError(err instanceof Error ? err.message : "Failed polling test status");
+        }
+      } finally {
+        pollInFlightRef.current = false;
       }
     };
 
@@ -231,16 +253,24 @@ export default function LoadTestPage() {
   };
 
   const handleCancel = async () => {
-    if (!activeTestId) return;
+    if (!activeTestId || cancelling) return;
+    setCancelling(true);
     try {
       await cancelTest(activeTestId);
       const st = await getTestStatus(activeTestId);
-      setLiveStatus(st);
-      if (TERMINAL_STATUSES.has(st.status)) {
-        stopPolling();
+      if (mountedRef.current) {
+        setLiveStatus(st);
+        if (TERMINAL_STATUSES.has(st.status)) {
+          stopPolling();
+          await fetchCompletedData(activeTestId);
+        }
       }
     } catch (err) {
-      setPollError(err instanceof Error ? err.message : "Failed to cancel test");
+      if (mountedRef.current) {
+        setPollError(err instanceof Error ? err.message : "Failed to cancel test");
+      }
+    } finally {
+      if (mountedRef.current) setCancelling(false);
     }
   };
 
@@ -468,11 +498,12 @@ export default function LoadTestPage() {
                 {!TERMINAL_STATUSES.has(liveStatus.status) && (
                   <button
                     type="button"
+                    disabled={cancelling}
                     onClick={handleCancel}
-                    className="inline-flex items-center gap-1.5 rounded border border-red-500/40 bg-red-950/30 px-3 py-1.5 text-xs text-red-300 hover:bg-red-900/40"
+                    className="inline-flex items-center gap-1.5 rounded border border-red-500/40 bg-red-950/30 px-3 py-1.5 text-xs text-red-300 hover:bg-red-900/40 disabled:opacity-50"
                   >
                     <Square className="h-3 w-3" />
-                    Cancel
+                    {cancelling ? "Cancelling…" : "Cancel"}
                   </button>
                 )}
                 <button

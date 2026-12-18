@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, RotateCcw, Square } from "lucide-react";
 import MainLayout from "@/components/layout/MainLayout";
@@ -28,25 +28,41 @@ export default function TestDetailPage() {
   const [analysis, setAnalysis] = useState<AIAnalysisResponse | null>(null);
   const [analysisLoading, setAnalysisLoading] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+
+  const mountedRef = useRef(true);
+  const inFlightRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const fetchDetail = useCallback(async () => {
-    if (!id) return;
+    if (!id || inFlightRef.current) return;
+    inFlightRef.current = true;
     try {
       const rec = await getTestById(id);
+      if (!mountedRef.current) return;
       setTest(rec);
       setError(null);
       if (rec.status === "completed") {
         try {
           const cached = await getAIAnalysis(id);
-          setAnalysis(cached);
+          if (mountedRef.current) setAnalysis(cached);
         } catch {
           // Analysis not yet generated
         }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load test details");
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : "Failed to load test details");
+      }
     } finally {
-      setLoading(false);
+      inFlightRef.current = false;
+      if (mountedRef.current) setLoading(false);
     }
   }, [id]);
 
@@ -76,12 +92,17 @@ export default function TestDetailPage() {
   };
 
   const handleCancel = async () => {
-    if (!id) return;
+    if (!id || cancelling) return;
+    setCancelling(true);
     try {
       await cancelTest(id);
       await fetchDetail();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to cancel test");
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : "Failed to cancel test");
+      }
+    } finally {
+      if (mountedRef.current) setCancelling(false);
     }
   };
 
@@ -138,10 +159,11 @@ export default function TestDetailPage() {
               {!TERMINAL_STATUSES.has(test.status) && (
                 <button
                   type="button"
+                  disabled={cancelling}
                   onClick={handleCancel}
-                  className="inline-flex items-center gap-1.5 rounded border border-red-500/40 bg-red-950/30 px-3 py-1.5 text-xs text-red-300 hover:bg-red-900/40"
+                  className="inline-flex items-center gap-1.5 rounded border border-red-500/40 bg-red-950/30 px-3 py-1.5 text-xs text-red-300 hover:bg-red-900/40 disabled:opacity-50"
                 >
-                  <Square className="h-3 w-3" /> Cancel
+                  <Square className="h-3 w-3" /> {cancelling ? "Cancelling…" : "Cancel"}
                 </button>
               )}
               <button
