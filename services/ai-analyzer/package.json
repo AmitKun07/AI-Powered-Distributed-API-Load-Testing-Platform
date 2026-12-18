@@ -2,10 +2,16 @@
   "name": "ai-analyzer",
   "version": "1.0.0",
   "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/*.test.js"
+  },
   "dependencies": {
+    "@google/genai": "^3.11.0",
+    "dotenv": "^16.0.0",
     "express": "^4.18.2",
     "node-fetch": "^3.3.2",
     "pg": "^8.11.0",
-    "dotenv": "^16.0.0"
+    "prom-client": "^15.1.3"
   }
 }
