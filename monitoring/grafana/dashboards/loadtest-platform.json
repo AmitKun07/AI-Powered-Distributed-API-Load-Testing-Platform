@@ -1,0 +1,98 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 0 },
+      "id": 1,
+      "targets": [
+        { "expr": "sum(rate(gateway_http_requests_total[1m]))", "legendFormat": "Gateway RPS", "refId": "A" }
+      ],
+      "title": "Gateway Request Rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 0 },
+      "id": 2,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(gateway_http_request_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "Gateway P95 Latency",
+          "refId": "A"
+        }
+      ],
+      "title": "Gateway P95 Latency",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": {}, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 0 },
+      "id": 3,
+      "targets": [
+        { "expr": "worker_active_jobs", "legendFormat": "Active Jobs", "refId": "A" },
+        { "expr": "rate(worker_jobs_completed_total[5m])", "legendFormat": "Completed/s", "refId": "B" },
+        { "expr": "rate(worker_jobs_failed_total[5m])", "legendFormat": "Failed/s", "refId": "C" }
+      ],
+      "title": "Worker Jobs & Concurrency",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": {}, "overrides": [] },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 7 },
+      "id": 4,
+      "targets": [
+        { "expr": "rate(worker_requests_successful_total[1m])", "legendFormat": "Successful/s", "refId": "A" },
+        { "expr": "rate(worker_requests_failed_total[1m])", "legendFormat": "Failed/s", "refId": "B" },
+        { "expr": "worker_active_requests", "legendFormat": "In-Flight Requests", "refId": "C" }
+      ],
+      "title": "Worker Target HTTP Requests",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": {}, "overrides": [] },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 7 },
+      "id": 5,
+      "targets": [
+        { "expr": "rate(processor_messages_persisted_total[5m])", "legendFormat": "Metrics Persisted/s", "refId": "A" },
+        { "expr": "rate(processor_duplicates_prevented_total[5m])", "legendFormat": "Duplicates Prevented/s", "refId": "B" },
+        { "expr": "rate(gateway_redis_cache_hits_total[5m])", "legendFormat": "Redis Hits/s", "refId": "C" },
+        { "expr": "rate(ai_analyzer_requests_total[5m])", "legendFormat": "AI Requests/s", "refId": "D" }
+      ],
+      "title": "Processor, Redis Cache & AI Analyzer",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "postgres", "uid": "PostgreSQL" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 14 },
+      "id": 6,
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT lt.id::text AS test_id, lt.url, lt.method, lt.status, tr.total_requests, tr.successful_requests, tr.failed_requests, tr.average_latency AS avg_ms, tr.p95_latency AS p95_ms, tr.rps, tr.error_rate, lt.created_at FROM load_tests lt LEFT JOIN test_results tr ON tr.test_id = lt.id ORDER BY lt.created_at DESC LIMIT 20;",
+          "refId": "A"
+        }
+      ],
+      "title": "Recent Load Tests (PostgreSQL)",
+      "type": "table"
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": ["loadtest", "distributed"],
+  "time": { "from": "now-1h", "to": "now" },
+  "title": "Distributed API Load Testing Platform",
+  "uid": "loadtest-platform-overview",
+  "version": 1
+}
