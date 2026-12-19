@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -15,6 +16,8 @@ import (
 // TestRecord represents a load_tests row combined with optional result metrics.
 type TestRecord struct {
 	TestID             string            `json:"test_id"`
+	SessionID          string            `json:"-"`
+	BulkTestID         string            `json:"bulk_test_id,omitempty"`
 	TestName           string            `json:"test_name"`
 	URL                string            `json:"url"`
 	Method             string            `json:"method"`
@@ -89,20 +92,39 @@ type SummaryPoint struct {
 	CreatedAt        time.Time `json:"created_at"`
 }
 
-// DashboardSummary holds aggregate platform metrics.
+// DashboardSummary holds aggregate platform metrics scoped to an anonymous session.
 type DashboardSummary struct {
-	TotalTests       int            `json:"total_tests"`
-	QueuedTests      int            `json:"queued_tests"`
-	RunningTests     int            `json:"running_tests"`
-	CompletedTests   int            `json:"completed_tests"`
-	FailedTests      int            `json:"failed_tests"`
-	CancelledTests   int            `json:"cancelled_tests"`
-	AverageLatencyMs float64        `json:"average_latency_ms"`
-	AverageRPS       float64        `json:"average_rps"`
-	AverageErrorRate float64        `json:"average_error_rate"`
-	RecentTests      []TestRecord   `json:"recent_tests"`
-	TimeSeries       []SummaryPoint `json:"time_series"`
+	TotalTests            int            `json:"total_tests"`
+	QueuedTests           int            `json:"queued_tests"`
+	RunningTests          int            `json:"running_tests"`
+	CompletedTests        int            `json:"completed_tests"`
+	FailedTests           int            `json:"failed_tests"`
+	CancelledTests        int            `json:"cancelled_tests"`
+	TotalRequestsExecuted int64          `json:"total_requests_executed"`
+	AverageLatencyMs      float64        `json:"average_latency_ms"`
+	P95LatencyMs          float64        `json:"p95_latency_ms"`
+	AverageRPS            float64        `json:"average_rps"`
+	AverageErrorRate      float64        `json:"average_error_rate"`
+	RecentTests           []TestRecord   `json:"recent_tests"`
+	TimeSeries            []SummaryPoint `json:"time_series"`
 }
+
+// QuotaPolicy configures concurrency-safe per-session PostgreSQL limits.
+type QuotaPolicy struct {
+	MaxActiveTests    int
+	MaxTestsPerHour   int
+	MaxBulkTestsHour  int
+	MaxBulkItems      int
+	StaleRunningAfter time.Duration
+}
+
+// QuotaError represents an enforced server-side quota violation returned as HTTP 429.
+type QuotaError struct {
+	Code    string
+	Message string
+}
+
+func (e *QuotaError) Error() string { return e.Message }
 
 type Store struct {
 	db *sql.DB
@@ -112,22 +134,56 @@ func NewStore(conn *sql.DB) *Store {
 	return &Store{db: conn}
 }
 
-// CreateTestWithOutbox inserts a load_tests row and a claimed kafka_outbox row atomically
-// so concurrent outbox relays cannot double-publish while the request handler performs
-// its initial Kafka write.
+func nullableUUID(id string) sql.NullString {
+	if strings.TrimSpace(id) == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: id, Valid: true}
+}
+
+// CreateTestWithOutbox inserts a load_tests row and a claimed kafka_outbox row atomically.
 func (s *Store) CreateTestWithOutbox(ctx context.Context, job contracts.LoadTestJob, topic string, payload []byte, ownerID string) error {
+	return db.WithTx(ctx, s.db, func(tx *sql.Tx) error {
+		return insertTestAndOutboxTx(ctx, tx, job, topic, payload, ownerID)
+	})
+}
+
+// CreateTestWithQuotaAndOutbox atomically locks the session row in PostgreSQL,
+// reaps stale jobs belonging to the session, enforces active & hourly quotas,
+// and creates both the load_tests row and leased kafka_outbox row in a single TX.
+func (s *Store) CreateTestWithQuotaAndOutbox(
+	ctx context.Context,
+	sessionID string,
+	quota QuotaPolicy,
+	job contracts.LoadTestJob,
+	topic string,
+	payload []byte,
+	ownerID string,
+) error {
+	if !contracts.IsValidUUID(sessionID) {
+		return &QuotaError{Code: "SESSION_INVALID", Message: "Valid anonymous session is required"}
+	}
+	job.SessionID = sessionID
+
 	headersJSON, err := json.Marshal(job.Headers)
 	if err != nil {
 		return err
 	}
+
 	return db.WithTx(ctx, s.db, func(tx *sql.Tx) error {
+		if err := lockAndCheckSingleQuotaTx(ctx, tx, sessionID, quota); err != nil {
+			return err
+		}
+
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO load_tests (
-				id, test_name, url, method, headers, body, timeout_ms,
+				id, session_id, bulk_test_id, test_name, url, method, headers, body, timeout_ms,
 				total_requests, concurrency, status, created_at, updated_at
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13)
 		`,
 			job.TestID,
+			sessionID,
+			nullableUUID(job.BulkTestID),
 			job.TestName,
 			job.URL,
 			job.Method,
@@ -154,6 +210,121 @@ func (s *Store) CreateTestWithOutbox(ctx context.Context, job contracts.LoadTest
 		}
 		return nil
 	})
+}
+
+func lockSessionTx(ctx context.Context, tx *sql.Tx, sessionID string) error {
+	var valid bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT (revoked_at IS NULL AND expires_at > NOW())
+		FROM anonymous_sessions
+		WHERE id = $1
+		FOR UPDATE
+	`, sessionID).Scan(&valid)
+	if errors.Is(err, sql.ErrNoRows) || !valid {
+		return &QuotaError{Code: "SESSION_INVALID", Message: "Anonymous session is expired or invalid"}
+	}
+	return err
+}
+
+func reapSessionStaleJobsTx(ctx context.Context, tx *sql.Tx, sessionID string, staleAfter time.Duration) error {
+	if staleAfter <= 0 {
+		staleAfter = 15 * time.Minute
+	}
+	cutoff := time.Now().UTC().Add(-staleAfter)
+	_, err := tx.ExecContext(ctx, `
+		UPDATE load_tests
+		SET status = 'failed',
+			error_message = 'worker execution lease expired before completion',
+			completed_at = COALESCE(completed_at, NOW()),
+			updated_at = NOW()
+		WHERE session_id = $1
+		  AND status = 'running'
+		  AND COALESCE(claimed_at, started_at, updated_at) < $2
+	`, sessionID, cutoff)
+	return err
+}
+
+func lockAndCheckSingleQuotaTx(ctx context.Context, tx *sql.Tx, sessionID string, quota QuotaPolicy) error {
+	if err := lockSessionTx(ctx, tx, sessionID); err != nil {
+		return err
+	}
+	if err := reapSessionStaleJobsTx(ctx, tx, sessionID, quota.StaleRunningAfter); err != nil {
+		return err
+	}
+
+	if quota.MaxActiveTests > 0 {
+		var activeCount int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM load_tests
+			WHERE session_id = $1 AND status IN ('queued', 'running')
+		`, sessionID).Scan(&activeCount); err != nil {
+			return err
+		}
+		if activeCount >= quota.MaxActiveTests {
+			return &QuotaError{
+				Code:    "SESSION_TEST_LIMIT_REACHED",
+				Message: fmt.Sprintf("You have reached the maximum number of concurrent active tests (%d).", quota.MaxActiveTests),
+			}
+		}
+	}
+
+	if quota.MaxTestsPerHour > 0 {
+		var hourlyCount int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM load_tests
+			WHERE session_id = $1 AND created_at >= NOW() - interval '1 hour'
+		`, sessionID).Scan(&hourlyCount); err != nil {
+			return err
+		}
+		if hourlyCount >= quota.MaxTestsPerHour {
+			return &QuotaError{
+				Code:    "SESSION_HOURLY_QUOTA_EXCEEDED",
+				Message: fmt.Sprintf("Hourly limit reached (%d tests per hour per session).", quota.MaxTestsPerHour),
+			}
+		}
+	}
+	return nil
+}
+
+func insertTestAndOutboxTx(ctx context.Context, tx *sql.Tx, job contracts.LoadTestJob, topic string, payload []byte, ownerID string) error {
+	headersJSON, err := json.Marshal(job.Headers)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO load_tests (
+			id, session_id, bulk_test_id, test_name, url, method, headers, body, timeout_ms,
+			total_requests, concurrency, status, created_at, updated_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13)
+	`,
+		job.TestID,
+		nullableUUID(job.SessionID),
+		nullableUUID(job.BulkTestID),
+		job.TestName,
+		job.URL,
+		job.Method,
+		headersJSON,
+		job.Body,
+		job.TimeoutMs,
+		job.Requests,
+		job.Concurrency,
+		contracts.StatusQueued,
+		job.CreatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("insert load_tests: %w", err)
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO kafka_outbox (
+			test_id, topic, payload, status, claimed_by, claimed_at, lease_expires_at, next_attempt_at
+		)
+		VALUES ($1, $2, $3, 'processing', $4, NOW(), NOW() + interval '15 seconds', NOW())
+	`, job.TestID, topic, payload, ownerID)
+	if err != nil {
+		return fmt.Errorf("insert kafka_outbox: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) MarkOutboxPublished(ctx context.Context, testID, ownerID string) error {
@@ -184,10 +355,25 @@ func (s *Store) ReleaseOutboxOnError(ctx context.Context, testID, ownerID, errMs
 	return err
 }
 
-func (s *Store) GetTestByID(ctx context.Context, testID string) (*TestRecord, error) {
+func (s *Store) TestBelongsToSession(ctx context.Context, testID, sessionID string) (bool, error) {
+	if !contracts.IsValidUUID(testID) || !contracts.IsValidUUID(sessionID) {
+		return false, nil
+	}
+	var owned bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM load_tests WHERE id = $1 AND session_id = $2)
+	`, testID, sessionID).Scan(&owned)
+	return owned, err
+}
+
+func (s *Store) GetTestByID(ctx context.Context, testID, sessionID string) (*TestRecord, error) {
+	if !contracts.IsValidUUID(sessionID) {
+		return nil, nil
+	}
 	row := s.db.QueryRowContext(ctx, `
 		SELECT
-			lt.id::text, lt.test_name, lt.url, lt.method, lt.headers, lt.body,
+			lt.id::text, COALESCE(lt.session_id::text, ''), COALESCE(lt.bulk_test_id::text, ''),
+			lt.test_name, lt.url, lt.method, lt.headers, lt.body,
 			lt.timeout_ms, lt.total_requests, lt.concurrency, lt.status,
 			lt.successful_requests, lt.failed_requests, lt.error_message,
 			lt.created_at, lt.started_at, lt.completed_at,
@@ -197,8 +383,8 @@ func (s *Store) GetTestByID(ctx context.Context, testID string) (*TestRecord, er
 			tr.status_code_distribution, tr.error_distribution, tr.created_at
 		FROM load_tests lt
 		LEFT JOIN test_results tr ON tr.test_id = lt.id
-		WHERE lt.id = $1
-	`, testID)
+		WHERE lt.id = $1 AND lt.session_id = $2
+	`, testID, sessionID)
 
 	rec, err := scanTestRecord(row)
 	if err == sql.ErrNoRows {
@@ -210,16 +396,20 @@ func (s *Store) GetTestByID(ctx context.Context, testID string) (*TestRecord, er
 	return rec, nil
 }
 
-func (s *Store) GetResultByTestID(ctx context.Context, testID string) (*TestResultRecord, error) {
+func (s *Store) GetResultByTestID(ctx context.Context, testID, sessionID string) (*TestResultRecord, error) {
+	if !contracts.IsValidUUID(sessionID) {
+		return nil, nil
+	}
 	row := s.db.QueryRowContext(ctx, `
 		SELECT
-			id, test_id::text, url, total_requests, successful_requests, failed_requests,
-			average_latency, p50_latency, p90_latency, p95_latency, p99_latency,
-			min_latency, max_latency, rps, error_rate, duration_ms,
-			status_code_distribution, error_distribution, created_at
-		FROM test_results
-		WHERE test_id = $1
-	`, testID)
+			tr.id, tr.test_id::text, tr.url, tr.total_requests, tr.successful_requests, tr.failed_requests,
+			tr.average_latency, tr.p50_latency, tr.p90_latency, tr.p95_latency, tr.p99_latency,
+			tr.min_latency, tr.max_latency, tr.rps, tr.error_rate, tr.duration_ms,
+			tr.status_code_distribution, tr.error_distribution, tr.created_at
+		FROM test_results tr
+		JOIN load_tests lt ON lt.id = tr.test_id
+		WHERE tr.test_id = $1 AND lt.session_id = $2
+	`, testID, sessionID)
 
 	var res TestResultRecord
 	var statusJSON, errJSON []byte
@@ -240,7 +430,10 @@ func (s *Store) GetResultByTestID(ctx context.Context, testID string) (*TestResu
 	return &res, nil
 }
 
-func (s *Store) ListTests(ctx context.Context, q ListTestsQuery) (*ListTestsResponse, error) {
+func (s *Store) ListTests(ctx context.Context, sessionID string, q ListTestsQuery) (*ListTestsResponse, error) {
+	if !contracts.IsValidUUID(sessionID) {
+		return &ListTestsResponse{Items: []TestRecord{}, Total: 0, Page: 1, Limit: 20, TotalPages: 1}, nil
+	}
 	if q.Page < 1 {
 		q.Page = 1
 	}
@@ -251,9 +444,9 @@ func (s *Store) ListTests(ctx context.Context, q ListTestsQuery) (*ListTestsResp
 		q.Limit = 100
 	}
 
-	whereClauses := []string{"1=1"}
-	args := []any{}
-	argIdx := 1
+	whereClauses := []string{"lt.session_id = $1"}
+	args := []any{sessionID}
+	argIdx := 2
 
 	if strings.TrimSpace(q.Search) != "" {
 		whereClauses = append(whereClauses, fmt.Sprintf("(lt.url ILIKE $%d OR lt.test_name ILIKE $%d)", argIdx, argIdx))
@@ -287,7 +480,8 @@ func (s *Store) ListTests(ctx context.Context, q ListTestsQuery) (*ListTestsResp
 	offset := (q.Page - 1) * q.Limit
 	listQuery := fmt.Sprintf(`
 		SELECT
-			lt.id::text, lt.test_name, lt.url, lt.method, lt.headers, '' AS body,
+			lt.id::text, COALESCE(lt.session_id::text, ''), COALESCE(lt.bulk_test_id::text, ''),
+			lt.test_name, lt.url, lt.method, lt.headers, '' AS body,
 			lt.timeout_ms, lt.total_requests, lt.concurrency, lt.status,
 			lt.successful_requests, lt.failed_requests, lt.error_message,
 			lt.created_at, lt.started_at, lt.completed_at,
@@ -335,7 +529,10 @@ func (s *Store) ListTests(ctx context.Context, q ListTestsQuery) (*ListTestsResp
 	}, nil
 }
 
-func (s *Store) CancelTest(ctx context.Context, testID string) (*TestRecord, bool, error) {
+func (s *Store) CancelTest(ctx context.Context, testID, sessionID string) (*TestRecord, bool, error) {
+	if !contracts.IsValidUUID(sessionID) {
+		return nil, false, nil
+	}
 	var updated bool
 	err := db.WithTx(ctx, s.db, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
@@ -344,8 +541,8 @@ func (s *Store) CancelTest(ctx context.Context, testID string) (*TestRecord, boo
 				error_message = 'cancelled by user',
 				completed_at = COALESCE(completed_at, NOW()),
 				updated_at = NOW()
-			WHERE id = $1 AND status IN ('queued', 'running')
-		`, testID)
+			WHERE id = $1 AND session_id = $2 AND status IN ('queued', 'running')
+		`, testID, sessionID)
 		if err != nil {
 			return err
 		}
@@ -354,7 +551,7 @@ func (s *Store) CancelTest(ctx context.Context, testID string) (*TestRecord, boo
 			updated = true
 			_, _ = tx.ExecContext(ctx, `
 				UPDATE kafka_outbox SET status = 'failed', last_error = 'cancelled by user'
-				WHERE test_id = $1 AND status = 'pending'
+				WHERE test_id = $1 AND status IN ('pending', 'processing')
 			`, testID)
 		}
 		return nil
@@ -362,14 +559,32 @@ func (s *Store) CancelTest(ctx context.Context, testID string) (*TestRecord, boo
 	if err != nil {
 		return nil, false, err
 	}
-	rec, err := s.GetTestByID(ctx, testID)
+	rec, err := s.GetTestByID(ctx, testID, sessionID)
 	return rec, updated, err
 }
 
-func (s *Store) GetSummary(ctx context.Context) (*DashboardSummary, error) {
+func (s *Store) DeleteTest(ctx context.Context, testID, sessionID string) (bool, error) {
+	if !contracts.IsValidUUID(sessionID) {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM load_tests
+		WHERE id = $1 AND session_id = $2
+	`, testID, sessionID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (s *Store) GetSummary(ctx context.Context, sessionID string) (*DashboardSummary, error) {
 	summary := &DashboardSummary{
 		RecentTests: []TestRecord{},
 		TimeSeries:  []SummaryPoint{},
+	}
+	if !contracts.IsValidUUID(sessionID) {
+		return summary, nil
 	}
 
 	err := s.db.QueryRowContext(ctx, `
@@ -381,7 +596,8 @@ func (s *Store) GetSummary(ctx context.Context) (*DashboardSummary, error) {
 			COUNT(*) FILTER (WHERE status = 'failed'),
 			COUNT(*) FILTER (WHERE status = 'cancelled')
 		FROM load_tests
-	`).Scan(
+		WHERE session_id = $1
+	`, sessionID).Scan(
 		&summary.TotalTests,
 		&summary.QueuedTests,
 		&summary.RunningTests,
@@ -395,16 +611,26 @@ func (s *Store) GetSummary(ctx context.Context) (*DashboardSummary, error) {
 
 	err = s.db.QueryRowContext(ctx, `
 		SELECT
-			COALESCE(AVG(average_latency), 0),
-			COALESCE(AVG(rps), 0),
-			COALESCE(AVG(error_rate), 0)
-		FROM test_results
-	`).Scan(&summary.AverageLatencyMs, &summary.AverageRPS, &summary.AverageErrorRate)
+			COALESCE(SUM(tr.total_requests), 0),
+			COALESCE(AVG(tr.average_latency), 0),
+			COALESCE(AVG(tr.p95_latency), 0),
+			COALESCE(AVG(tr.rps), 0),
+			COALESCE(AVG(tr.error_rate), 0)
+		FROM test_results tr
+		JOIN load_tests lt ON lt.id = tr.test_id
+		WHERE lt.session_id = $1
+	`, sessionID).Scan(
+		&summary.TotalRequestsExecuted,
+		&summary.AverageLatencyMs,
+		&summary.P95LatencyMs,
+		&summary.AverageRPS,
+		&summary.AverageErrorRate,
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	recent, err := s.ListTests(ctx, ListTestsQuery{Page: 1, Limit: 8, Sort: "newest"})
+	recent, err := s.ListTests(ctx, sessionID, ListTestsQuery{Page: 1, Limit: 8, Sort: "newest"})
 	if err != nil {
 		return nil, err
 	}
@@ -418,9 +644,10 @@ func (s *Store) GetSummary(ctx context.Context) (*DashboardSummary, error) {
 			tr.created_at
 		FROM test_results tr
 		JOIN load_tests lt ON lt.id = tr.test_id
+		WHERE lt.session_id = $1
 		ORDER BY tr.created_at DESC
 		LIMIT 20
-	`)
+	`, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -438,7 +665,6 @@ func (s *Store) GetSummary(ctx context.Context) (*DashboardSummary, error) {
 		}
 		pts = append(pts, p)
 	}
-	// Reverse to chronological order for charts
 	for i, j := 0, len(pts)-1; i < j; i, j = i+1, j-1 {
 		pts[i], pts[j] = pts[j], pts[i]
 	}
@@ -446,20 +672,25 @@ func (s *Store) GetSummary(ctx context.Context) (*DashboardSummary, error) {
 	return summary, nil
 }
 
-func (s *Store) GetLegacyResults(ctx context.Context, limit int) ([]TestResultRecord, error) {
+func (s *Store) GetLegacyResults(ctx context.Context, sessionID string, limit int) ([]TestResultRecord, error) {
+	if !contracts.IsValidUUID(sessionID) {
+		return []TestResultRecord{}, nil
+	}
 	if limit <= 0 {
 		limit = 50
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT
-			id, COALESCE(test_id::text, ''), url, total_requests, successful_requests, failed_requests,
-			average_latency, p50_latency, p90_latency, p95_latency, p99_latency,
-			min_latency, max_latency, rps, error_rate, duration_ms,
-			status_code_distribution, error_distribution, created_at
-		FROM test_results
-		ORDER BY created_at DESC, id DESC
-		LIMIT $1
-	`, limit)
+			tr.id, COALESCE(tr.test_id::text, ''), tr.url, tr.total_requests, tr.successful_requests, tr.failed_requests,
+			tr.average_latency, tr.p50_latency, tr.p90_latency, tr.p95_latency, tr.p99_latency,
+			tr.min_latency, tr.max_latency, tr.rps, tr.error_rate, tr.duration_ms,
+			tr.status_code_distribution, tr.error_distribution, tr.created_at
+		FROM test_results tr
+		JOIN load_tests lt ON lt.id = tr.test_id
+		WHERE lt.session_id = $1
+		ORDER BY tr.created_at DESC, tr.id DESC
+		LIMIT $2
+	`, sessionID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -500,7 +731,8 @@ func scanTestRecord(row rowScanner) (*TestRecord, error) {
 	var resCreatedAt sql.NullTime
 
 	err := row.Scan(
-		&rec.TestID, &rec.TestName, &rec.URL, &rec.Method, &headersBytes, &rec.Body,
+		&rec.TestID, &rec.SessionID, &rec.BulkTestID,
+		&rec.TestName, &rec.URL, &rec.Method, &headersBytes, &rec.Body,
 		&rec.TimeoutMs, &rec.TotalRequests, &rec.Concurrency, &rec.Status,
 		&rec.SuccessfulRequests, &rec.FailedRequests, &rec.ErrorMessage,
 		&rec.CreatedAt, &startedAt, &completedAt,

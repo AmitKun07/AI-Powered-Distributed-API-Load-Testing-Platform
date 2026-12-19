@@ -1,4 +1,22 @@
 import express from "express";
+import crypto from "node:crypto";
+
+function createInternalAuthMiddleware(secret) {
+  const expected = secret ? Buffer.from(String(secret), "utf8") : null;
+  return function requireInternalServiceKey(req, res, next) {
+    if (!expected || expected.length === 0) {
+      return next();
+    }
+    const providedRaw = req.get("x-internal-service-key") || "";
+    const provided = Buffer.from(providedRaw, "utf8");
+    if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
+      return res.status(403).json({
+        error: "Forbidden: direct unauthenticated access to AI analyzer is not permitted",
+      });
+    }
+    return next();
+  };
+}
 
 function createRateLimiter({ windowMs, max }) {
   const hits = new Map();
@@ -65,8 +83,9 @@ export function createApp({ pool, service, metrics, config }) {
     windowMs: config.rateLimitWindowMs || 60000,
     max: config.rateLimitMax || 15,
   });
+  const requireInternal = createInternalAuthMiddleware(config.internalServiceSecret);
 
-  app.get("/api/v1/analyze/:test_id", async (req, res) => {
+  app.get("/api/v1/analyze/:test_id", requireInternal, async (req, res) => {
     try {
       const data = await service.getAnalysis(req.params.test_id);
       res.json(data);
@@ -78,7 +97,7 @@ export function createApp({ pool, service, metrics, config }) {
     }
   });
 
-  app.post("/api/v1/analyze/:test_id", limiter, async (req, res) => {
+  app.post("/api/v1/analyze/:test_id", requireInternal, limiter, async (req, res) => {
     try {
       const force = Boolean(req.body?.force) || req.query.refresh === "true";
       const data = await service.analyzeTest(req.params.test_id, { force });
@@ -100,7 +119,7 @@ export function createApp({ pool, service, metrics, config }) {
   });
 
   // Legacy route alias
-  app.get("/analyze/:test_id", async (req, res) => {
+  app.get("/analyze/:test_id", requireInternal, async (req, res) => {
     try {
       const data = await service.analyzeTest(req.params.test_id, { force: false });
       res.json(data);

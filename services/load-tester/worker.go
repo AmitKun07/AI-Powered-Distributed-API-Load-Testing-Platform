@@ -498,23 +498,31 @@ func handleMessage(
 	wMetrics.ActiveJobs.Inc()
 	defer wMetrics.ActiveJobs.Dec()
 
-	// Create cancellable job context that polls for user cancellation every 1s
+	// Create cancellable job context that polls for cancellation every 1s
+	// and renews the PostgreSQL execution lease every 60s so valid long-running jobs
+	// are never misclassified as stale by the reaper.
 	jobCtx, jobCancel := context.WithCancel(ctx)
 	defer jobCancel()
 
 	cancelMonitorDone := make(chan struct{})
 	go func() {
 		defer close(cancelMonitorDone)
-		ticker := time.NewTicker(1 * time.Second)
-		defer ticker.Stop()
+		cancelTicker := time.NewTicker(1 * time.Second)
+		leaseTicker := time.NewTicker(60 * time.Second)
+		defer cancelTicker.Stop()
+		defer leaseTicker.Stop()
 		for {
 			select {
 			case <-jobCtx.Done():
 				return
-			case <-ticker.C:
+			case <-cancelTicker.C:
 				if isTestCancelled(jobCtx, pgDB, redisClient, job.TestID) {
 					jobCancel()
 					return
+				}
+			case <-leaseTicker.C:
+				if err := renewJobLease(jobCtx, pgDB, job.TestID, workerID); err != nil && jobCtx.Err() == nil {
+					log.Warn("failed to renew worker job lease", "test_id", job.TestID, "error", err.Error())
 				}
 			}
 		}
@@ -592,12 +600,28 @@ func handleMessage(
 	return nil
 }
 
+func renewJobLease(ctx context.Context, pgDB *sql.DB, testID, workerID string) error {
+	opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_, err := pgDB.ExecContext(opCtx, `
+		UPDATE load_tests
+		SET claimed_at = NOW(), updated_at = NOW()
+		WHERE id = $1 AND claimed_by = $2 AND status = 'running'
+	`, testID, workerID)
+	return err
+}
+
 func isTestCancelled(ctx context.Context, pgDB *sql.DB, redisClient *cache.Client, testID string) bool {
 	if cached, ok := redisClient.GetStatus(ctx, testID); ok && cached.Status == contracts.StatusCancelled {
 		return true
 	}
 	var st string
-	if err := pgDB.QueryRowContext(ctx, `SELECT status FROM load_tests WHERE id = $1`, testID).Scan(&st); err == nil {
+	err := pgDB.QueryRowContext(ctx, `SELECT status FROM load_tests WHERE id = $1`, testID).Scan(&st)
+	if errors.Is(err, sql.ErrNoRows) {
+		// If the user deleted the test record while active, halt execution immediately.
+		return true
+	}
+	if err == nil {
 		return st == contracts.StatusCancelled
 	}
 	return false

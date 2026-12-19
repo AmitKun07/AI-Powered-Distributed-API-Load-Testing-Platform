@@ -24,6 +24,8 @@ const (
 type LoadTestJob struct {
 	Version     string            `json:"version"`
 	TestID      string            `json:"test_id"`
+	SessionID   string            `json:"session_id,omitempty"`
+	BulkTestID  string            `json:"bulk_test_id,omitempty"`
 	TestName    string            `json:"test_name,omitempty"`
 	URL         string            `json:"url"`
 	Method      string            `json:"method"`

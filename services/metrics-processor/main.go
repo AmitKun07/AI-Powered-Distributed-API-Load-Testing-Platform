@@ -326,7 +326,11 @@ func saveMetricsTx(ctx context.Context, pgDB *sql.DB, m contracts.MetricsPayload
 	var finalStatus string
 	err = db.WithTx(ctx, pgDB, func(tx *sql.Tx) error {
 		var existingStatus string
-		err := tx.QueryRowContext(ctx, `SELECT status FROM load_tests WHERE id = $1 FOR UPDATE`, m.TestID).Scan(&existingStatus)
+		var bulkTestID sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT status, bulk_test_id::text FROM load_tests WHERE id = $1 FOR UPDATE`, m.TestID).Scan(&existingStatus, &bulkTestID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: load_test %s no longer exists", kafkautil.ErrPermanent, m.TestID)
+		}
 		if err != nil {
 			return err
 		}
@@ -396,7 +400,25 @@ func saveMetricsTx(ctx context.Context, pgDB *sql.DB, m contracts.MetricsPayload
 			WHERE id = $1
 			RETURNING status
 		`, m.TestID, nextStatus, m.SuccessfulRequests, m.FailedRequests, m.ErrorMessage, completedAt).Scan(&finalStatus)
-		return err
+		if err != nil {
+			return err
+		}
+
+		if bulkTestID.Valid && bulkTestID.String != "" {
+			_, _ = tx.ExecContext(ctx, `
+				UPDATE bulk_tests bt
+				SET status = CASE
+					WHEN EXISTS (SELECT 1 FROM load_tests lt WHERE lt.bulk_test_id = bt.id AND lt.status IN ('queued', 'running')) THEN 'running'
+					WHEN NOT EXISTS (SELECT 1 FROM load_tests lt WHERE lt.bulk_test_id = bt.id AND lt.status <> 'completed') THEN 'completed'
+					WHEN NOT EXISTS (SELECT 1 FROM load_tests lt WHERE lt.bulk_test_id = bt.id AND lt.status <> 'cancelled') THEN 'cancelled'
+					WHEN NOT EXISTS (SELECT 1 FROM load_tests lt WHERE lt.bulk_test_id = bt.id AND lt.status <> 'failed') THEN 'failed'
+					ELSE 'partial'
+				END,
+				updated_at = NOW()
+				WHERE bt.id = $1
+			`, bulkTestID.String)
+		}
+		return nil
 	})
 	return inserted, finalStatus, err
 }

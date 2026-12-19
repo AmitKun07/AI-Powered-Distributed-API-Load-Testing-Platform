@@ -124,6 +124,39 @@ func TestIntegration_StaleRunningJobReaperMarksFailed(t *testing.T) {
 	}
 }
 
+func TestIntegration_WorkerLeaseRenewalPreventsStaleReap(t *testing.T) {
+	conn := requireWorkerDB(t)
+	ctx := context.Background()
+	id, _ := contracts.NewUUID()
+	insertLoadTestRow(t, conn, id, contracts.StatusQueued)
+
+	workerID := "worker-heartbeat-test"
+	claimed, _, err := claimQueuedJob(ctx, conn, id, workerID, time.Now().UTC().Add(-20*time.Minute))
+	if err != nil || !claimed {
+		t.Fatalf("claimQueuedJob: claimed=%v err=%v", claimed, err)
+	}
+
+	// Simulate valid long-running job renewing its lease before stale reaper checks
+	if err := renewJobLease(ctx, conn, id, workerID); err != nil {
+		t.Fatalf("renewJobLease: %v", err)
+	}
+	if _, err := reapStaleRunningJobs(ctx, conn, nil, 15*time.Minute); err != nil {
+		t.Fatalf("reapStaleRunningJobs: %v", err)
+	}
+
+	var status string
+	_ = conn.QueryRowContext(ctx, `SELECT status FROM load_tests WHERE id = $1`, id).Scan(&status)
+	if status != contracts.StatusRunning {
+		t.Fatalf("expected heartbeating long-running job to remain running, got %s", status)
+	}
+
+	// If the running test record is deleted, isTestCancelled must halt execution immediately
+	_, _ = conn.ExecContext(ctx, `DELETE FROM load_tests WHERE id = $1`, id)
+	if !isTestCancelled(ctx, conn, nil, id) {
+		t.Fatalf("expected deleted running test to signal cancellation immediately")
+	}
+}
+
 func TestIntegration_CancellationVsCompletionRaceInvariants(t *testing.T) {
 	conn := requireWorkerDB(t)
 	ctx := context.Background()

@@ -55,5 +55,6 @@ export function loadConfig(env = process.env) {
     geminiTimeoutMs: Number(env.GEMINI_TIMEOUT_MS || 25000),
     rateLimitWindowMs: Number(env.AI_RATE_LIMIT_WINDOW_MS || 60000),
     rateLimitMax: Number(env.AI_RATE_LIMIT_MAX || 15),
+    internalServiceSecret: (env.INTERNAL_SERVICE_SECRET || "").trim(),
   };
 }

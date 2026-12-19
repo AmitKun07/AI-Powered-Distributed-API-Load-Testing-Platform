@@ -36,6 +36,8 @@ func main() {
 		"database", cfg.RedactedDatabaseURL(),
 		"kafka_brokers", cfg.KafkaBrokers,
 		"allow_private_targets", cfg.AllowPrivateTargets,
+		"cookie_secure", cfg.CookieSecure,
+		"cookie_same_site", cfg.CookieSameSite,
 	)
 
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -83,6 +85,7 @@ func main() {
 		store:       store,
 		cache:       redisClient,
 		kafkaWriter: kafkaWriter,
+		rateLimiter: NewSessionRateLimiter(redisClient, time.Minute),
 		httpClient: validate.NewSafeHTTPClient(validate.SafeClientOptions{
 			AllowPrivateTargets: cfg.AllowPrivateTargets,
 			MaxRedirects:        5,
@@ -95,12 +98,14 @@ func main() {
 		metrics: gwMetrics,
 	}
 
+	go srv.RunSessionCleanup(rootCtx)
+
 	router := buildRouter(srv)
 
 	corsHandler := cors.New(cors.Options{
-		AllowedOrigins:   cfg.FrontendOrigins,
+		AllowedOrigins:   filterNonWildcardOrigins(cfg.FrontendOrigins),
 		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Content-Type", "Authorization", "X-Requested-With"},
+		AllowedHeaders:   []string{"Content-Type", "X-Requested-With"},
 		AllowCredentials: true,
 	})
 
@@ -130,6 +135,19 @@ func main() {
 	}
 }
 
+func filterNonWildcardOrigins(origins []string) []string {
+	out := make([]string, 0, len(origins))
+	for _, o := range origins {
+		if o != "" && o != "*" {
+			out = append(out, o)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"http://localhost:5173"}
+	}
+	return out
+}
+
 func buildRouter(srv *Server) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
@@ -142,25 +160,44 @@ func buildRouter(srv *Server) *gin.Engine {
 	router.GET("/ready", srv.Ready)
 	router.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
-	// Backward-compatible legacy routes
-	router.POST("/test", srv.CreateTest)
-	router.GET("/results", srv.GetLegacyResults)
+	// Backward-compatible legacy routes also enforce anonymous session ownership and CSRF origin rules.
+	router.POST("/test", srv.RequireAnonymousSession(), srv.RequireCSRFOrigin(), srv.RateLimitMiddleware("create_test", srv.rateLimitPerMin), srv.CreateTest)
+	router.GET("/results", srv.RequireAnonymousSession(), srv.GetLegacyResults)
 
 	v1 := router.Group("/api/v1")
 	{
-		v1.POST("/tests", srv.CreateTest)
-		v1.GET("/tests", srv.ListTests)
-		v1.GET("/tests/:id", srv.GetTest)
-		v1.GET("/tests/:id/status", srv.GetTestStatus)
-		v1.GET("/tests/:id/results", srv.GetTestResults)
-		v1.POST("/tests/:id/cancel", srv.CancelTest)
-
-		v1.GET("/summary", srv.GetSummary)
 		v1.GET("/config", srv.GetConfig)
-		v1.POST("/request", srv.ExecuteWorkspaceRequest)
 
-		v1.POST("/analyze/:test_id", srv.ProxyAnalyze)
-		v1.GET("/analyze/:test_id", srv.ProxyAnalyze)
+		// Anonymous session lifecycle
+		v1.POST("/session/anonymous", srv.RequireCSRFOrigin(), srv.CreateAnonymousSession)
+		v1.GET("/session", srv.GetSession)
+		v1.DELETE("/session", srv.RequireCSRFOrigin(), srv.DeleteSession)
+
+		// Ownership-scoped & CSRF-protected endpoints
+		authed := v1.Group("")
+		authed.Use(srv.RequireAnonymousSession(), srv.RequireCSRFOrigin())
+		{
+			authed.POST("/tests", srv.RateLimitMiddleware("create_test", srv.rateLimitPerMin), srv.CreateTest)
+			authed.GET("/tests", srv.ListTests)
+			authed.GET("/tests/:id", srv.GetTest)
+			authed.GET("/tests/:id/status", srv.GetTestStatus)
+			authed.GET("/tests/:id/results", srv.GetTestResults)
+			authed.GET("/tests/:id/metrics", srv.GetTestResults)
+			authed.POST("/tests/:id/cancel", srv.CancelTest)
+			authed.DELETE("/tests/:id", srv.DeleteTest)
+
+			authed.POST("/bulk-tests", srv.RateLimitMiddleware("create_bulk", srv.rateLimitPerMin), srv.CreateBulkTest)
+			authed.GET("/bulk-tests", srv.ListBulkTestsHandler)
+			authed.GET("/bulk-tests/:id", srv.GetBulkTestHandler)
+			authed.POST("/bulk-tests/:id/cancel", srv.CancelBulkTestHandler)
+			authed.DELETE("/bulk-tests/:id", srv.DeleteBulkTestHandler)
+
+			authed.GET("/summary", srv.GetSummary)
+			authed.POST("/request", srv.RateLimitMiddleware("workspace_req", srv.rateLimitPerMin), srv.ExecuteWorkspaceRequest)
+
+			authed.POST("/analyze/:test_id", srv.RateLimitMiddleware("ai_analyze", srv.rateLimitPerMin), srv.ProxyAnalyze)
+			authed.GET("/analyze/:test_id", srv.ProxyAnalyze)
+		}
 	}
 
 	return router

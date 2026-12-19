@@ -208,3 +208,45 @@ func (c *Client) InvalidateTest(ctx context.Context, testID string) {
 	defer cancel()
 	_ = c.rdb.Del(opCtx, StatusKey(testID), MetadataKey(testID), ResultKey(testID)).Err()
 }
+
+var slidingRateLimitScript = redis.NewScript(`
+local current = redis.call("INCR", KEYS[1])
+local pttl = redis.call("PTTL", KEYS[1])
+if current == 1 or pttl < 0 then
+  redis.call("PEXPIRE", KEYS[1], ARGV[1])
+  pttl = tonumber(ARGV[1])
+end
+return {current, pttl}
+`)
+
+// AllowFixedWindow executes an atomic Redis INCR+PEXPIRE rate-limit check.
+// Returns (allowed, remaining, resetMs, err). When Redis is unavailable, err is non-nil
+// so callers can apply a local fallback limiter rather than failing open silently.
+func (c *Client) AllowFixedWindow(ctx context.Context, key string, limit int, window time.Duration) (bool, int, int64, error) {
+	if c == nil || c.rdb == nil {
+		return false, 0, 0, fmt.Errorf("redis client not configured")
+	}
+	opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	res, err := slidingRateLimitScript.Run(opCtx, c.rdb, []string{key}, window.Milliseconds()).Slice()
+	if err != nil {
+		if c.onError != nil {
+			c.onError()
+		}
+		return false, 0, 0, err
+	}
+	if len(res) < 2 {
+		return false, 0, 0, fmt.Errorf("unexpected redis rate limit script response")
+	}
+	count, ok1 := res[0].(int64)
+	pttl, ok2 := res[1].(int64)
+	if !ok1 || !ok2 {
+		return false, 0, 0, fmt.Errorf("invalid redis rate limit script types")
+	}
+	remaining := limit - int(count)
+	if remaining < 0 {
+		remaining = 0
+	}
+	return int(count) <= limit, remaining, pttl, nil
+}

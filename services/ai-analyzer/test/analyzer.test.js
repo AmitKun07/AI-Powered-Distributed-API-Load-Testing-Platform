@@ -226,3 +226,34 @@ test("AI analyzer returns error when Gemini fails and when test is missing", asy
     srv2.server.close();
   }
 });
+
+test("AI analyzer blocks unauthenticated direct access when internalServiceSecret is configured", async () => {
+  const pool = createFakePool({ testRow: null });
+  const service = createAnalyzerService({
+    pool,
+    generateAnalysis: async () => ({}),
+  });
+  const app = createApp({
+    pool,
+    service,
+    config: { geminiApiKey: "k", geminiModel: "gemini-2.5-flash", internalServiceSecret: "super-internal-secret" },
+  });
+  const { server, baseUrl } = await startTestServer(app);
+  try {
+    const noKey = await fetch(`${baseUrl}/api/v1/analyze/${VALID_UUID}`);
+    assert.equal(noKey.status, 403);
+
+    const wrongKey = await fetch(`${baseUrl}/api/v1/analyze/${VALID_UUID}`, {
+      headers: { "X-Internal-Service-Key": "wrong-key" },
+    });
+    assert.equal(wrongKey.status, 403);
+
+    // Passes internal auth (reaches service validation -> 404 test not found)
+    const validKey = await fetch(`${baseUrl}/api/v1/analyze/${VALID_UUID}`, {
+      headers: { "X-Internal-Service-Key": "super-internal-secret" },
+    });
+    assert.equal(validKey.status, 404);
+  } finally {
+    server.close();
+  }
+});

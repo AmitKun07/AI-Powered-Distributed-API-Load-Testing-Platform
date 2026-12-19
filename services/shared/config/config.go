@@ -28,10 +28,26 @@ type Config struct {
 	DefaultTimeoutMs       int
 	MaxTimeoutMs           int
 	MaxBodyBytes           int
-	AllowPrivateTargets    bool
-	Allow3xxSuccess        bool
-	RunningInDocker        bool
-	LogLevel               string
+	AllowPrivateTargets          bool
+	Allow3xxSuccess              bool
+	RunningInDocker              bool
+	LogLevel                     string
+	AnonymousSessionTTLDays      int
+	CookieName                   string
+	CookieSecure                 bool
+	CookieSameSite               string
+	AnonymousMaxActiveTests      int
+	AnonymousMaxTestsPerHour     int
+	AnonymousMaxBulkTestsPerHour int
+	AnonymousMaxRequestsPerTest  int
+	AnonymousMaxConcurrency      int
+	AnonymousMaxTestDurationSecs int
+	AnonymousMaxBulkItems        int
+	AnonymousRateLimitPerMin     int
+	GatewayReplicas              int
+	RateLimitFailClosed          bool
+	TrustedProxies               []string
+	InternalServiceSecret        string
 }
 
 // LookupFunc abstracts environment variable lookup for deterministic testing.
@@ -142,35 +158,114 @@ func LoadFromLookup(serviceName string, lookup LookupFunc) (*Config, error) {
 		return nil, err
 	}
 
+	sessionTTLDays, err := getInt("ANONYMOUS_SESSION_TTL_DAYS", 30)
+	if err != nil {
+		return nil, err
+	}
+	cookieSecure, err := getBool("COOKIE_SECURE", true)
+	if err != nil {
+		return nil, err
+	}
+	cookieSameSite := strings.ToLower(get("COOKIE_SAME_SITE", "lax"))
+	switch cookieSameSite {
+	case "lax", "strict", "none":
+	default:
+		return nil, fmt.Errorf("COOKIE_SAME_SITE must be lax, strict, or none")
+	}
+	if cookieSameSite == "none" && !cookieSecure {
+		return nil, fmt.Errorf("COOKIE_SAME_SITE=none requires COOKIE_SECURE=true")
+	}
+
+	anonMaxActive, err := getInt("ANONYMOUS_MAX_ACTIVE_TESTS", 1)
+	if err != nil {
+		return nil, err
+	}
+	anonMaxHourly, err := getInt("ANONYMOUS_MAX_TESTS_PER_HOUR", 10)
+	if err != nil {
+		return nil, err
+	}
+	anonMaxBulkHourly, err := getInt("ANONYMOUS_MAX_BULK_TESTS_PER_HOUR", 3)
+	if err != nil {
+		return nil, err
+	}
+	anonMaxReq, err := getInt("ANONYMOUS_MAX_REQUESTS_PER_TEST", 1000)
+	if err != nil {
+		return nil, err
+	}
+	anonMaxConc, err := getInt("ANONYMOUS_MAX_CONCURRENCY", 10)
+	if err != nil {
+		return nil, err
+	}
+	anonMaxDurSecs, err := getInt("ANONYMOUS_MAX_TEST_DURATION_SECONDS", 60)
+	if err != nil {
+		return nil, err
+	}
+	anonMaxBulkItems, err := getInt("ANONYMOUS_MAX_BULK_ITEMS", 5)
+	if err != nil {
+		return nil, err
+	}
+	anonRatePerMin, err := getInt("ANONYMOUS_RATE_LIMIT_PER_MIN", 30)
+	if err != nil {
+		return nil, err
+	}
+	gatewayReplicas, err := getInt("GATEWAY_REPLICAS", 1)
+	if err != nil {
+		return nil, err
+	}
+	rateLimitFailClosed, err := getBool("RATE_LIMIT_FAIL_CLOSED", false)
+	if err != nil {
+		return nil, err
+	}
+	trustedProxies := splitCSV(get("TRUSTED_PROXIES", "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"))
+
 	if workerLimit <= 0 || maxReq <= 0 || maxConc <= 0 || defaultTimeout <= 0 || maxTimeout < defaultTimeout || maxBody <= 0 {
 		return nil, fmt.Errorf("numeric limits (WORKER_CONCURRENCY_LIMIT, MAX_REQUESTS, MAX_CONCURRENCY, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, MAX_BODY_BYTES) must be positive and MAX_TIMEOUT_MS >= DEFAULT_TIMEOUT_MS")
+	}
+	if sessionTTLDays <= 0 || anonMaxActive <= 0 || anonMaxHourly <= 0 || anonMaxBulkHourly <= 0 || anonMaxReq <= 0 || anonMaxConc <= 0 || anonMaxDurSecs <= 0 || anonMaxBulkItems <= 0 || anonRatePerMin <= 0 || gatewayReplicas <= 0 {
+		return nil, fmt.Errorf("anonymous session TTL, gateway replicas, and quota limits must be positive integers")
 	}
 
 	origins := splitCSV(get("FRONTEND_ORIGIN", "http://localhost:5173,http://localhost:3001,http://localhost:80"))
 
 	return &Config{
-		ServiceName:            serviceName,
-		ServerPort:             get("SERVER_PORT", "8080"),
-		MetricsPort:            get("METRICS_PORT", defaultMetricsPort),
-		DatabaseURL:            dbURL,
-		RedisURL:               redisURL,
-		KafkaBrokers:           brokers,
-		KafkaJobsTopic:         get("KAFKA_JOBS_TOPIC", "loadtest-jobs"),
-		KafkaMetricsTopic:      get("KAFKA_METRICS_TOPIC", "metrics"),
-		KafkaJobsDLQTopic:      get("KAFKA_JOBS_DLQ_TOPIC", "loadtest-jobs-dlq"),
-		KafkaMetricsDLQTopic:   get("KAFKA_METRICS_DLQ_TOPIC", "metrics-dlq"),
-		FrontendOrigins:        origins,
-		AIAnalyzerURL:          strings.TrimRight(get("AI_ANALYZER_URL", defaultAIURL), "/"),
-		WorkerConcurrencyLimit: workerLimit,
-		MaxRequests:            maxReq,
-		MaxConcurrency:         maxConc,
-		DefaultTimeoutMs:       defaultTimeout,
-		MaxTimeoutMs:           maxTimeout,
-		MaxBodyBytes:           maxBody,
-		AllowPrivateTargets:    allowPrivate,
-		Allow3xxSuccess:        allow3xx,
-		RunningInDocker:        inDocker,
-		LogLevel:               strings.ToLower(get("LOG_LEVEL", "info")),
+		ServiceName:                  serviceName,
+		ServerPort:                   get("SERVER_PORT", "8080"),
+		MetricsPort:                  get("METRICS_PORT", defaultMetricsPort),
+		DatabaseURL:                  dbURL,
+		RedisURL:                     redisURL,
+		KafkaBrokers:                 brokers,
+		KafkaJobsTopic:               get("KAFKA_JOBS_TOPIC", "loadtest-jobs"),
+		KafkaMetricsTopic:            get("KAFKA_METRICS_TOPIC", "metrics"),
+		KafkaJobsDLQTopic:            get("KAFKA_JOBS_DLQ_TOPIC", "loadtest-jobs-dlq"),
+		KafkaMetricsDLQTopic:         get("KAFKA_METRICS_DLQ_TOPIC", "metrics-dlq"),
+		FrontendOrigins:              origins,
+		AIAnalyzerURL:                strings.TrimRight(get("AI_ANALYZER_URL", defaultAIURL), "/"),
+		WorkerConcurrencyLimit:       workerLimit,
+		MaxRequests:                  maxReq,
+		MaxConcurrency:               maxConc,
+		DefaultTimeoutMs:             defaultTimeout,
+		MaxTimeoutMs:                 maxTimeout,
+		MaxBodyBytes:                 maxBody,
+		AllowPrivateTargets:          allowPrivate,
+		Allow3xxSuccess:              allow3xx,
+		RunningInDocker:              inDocker,
+		LogLevel:                     strings.ToLower(get("LOG_LEVEL", "info")),
+		AnonymousSessionTTLDays:      sessionTTLDays,
+		CookieName:                   get("COOKIE_NAME", "anonymous_session"),
+		CookieSecure:                 cookieSecure,
+		CookieSameSite:               cookieSameSite,
+		AnonymousMaxActiveTests:      anonMaxActive,
+		AnonymousMaxTestsPerHour:     anonMaxHourly,
+		AnonymousMaxBulkTestsPerHour: anonMaxBulkHourly,
+		AnonymousMaxRequestsPerTest:  anonMaxReq,
+		AnonymousMaxConcurrency:      anonMaxConc,
+		AnonymousMaxTestDurationSecs: anonMaxDurSecs,
+		AnonymousMaxBulkItems:        anonMaxBulkItems,
+		AnonymousRateLimitPerMin:     anonRatePerMin,
+		GatewayReplicas:              gatewayReplicas,
+		RateLimitFailClosed:          rateLimitFailClosed,
+		TrustedProxies:               trustedProxies,
+		InternalServiceSecret:        get("INTERNAL_SERVICE_SECRET", ""),
 	}, nil
 }
 

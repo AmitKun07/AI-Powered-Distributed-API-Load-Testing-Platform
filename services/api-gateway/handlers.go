@@ -30,6 +30,7 @@ type Server struct {
 	store       *Store
 	cache       *cache.Client
 	kafkaWriter *kafka.Writer
+	rateLimiter *SessionRateLimiter
 	httpClient  *http.Client
 	aiClient    *http.Client
 	log         *slog.Logger
@@ -43,6 +44,7 @@ type GatewayMetrics struct {
 	ActiveRequests        prometheus.Gauge
 	TestSubmissionsTotal  prometheus.Counter
 	TestSubmissionsFailed *prometheus.CounterVec
+	RateLimiterFallback   prometheus.Counter
 }
 
 func NewGatewayMetrics(reg prometheus.Registerer) *GatewayMetrics {
@@ -88,6 +90,12 @@ func NewGatewayMetrics(reg prometheus.Registerer) *GatewayMetrics {
 			},
 			[]string{"reason"},
 		),
+		RateLimiterFallback: prometheus.NewCounter(
+			prometheus.CounterOpts{
+				Name: "gateway_rate_limiter_fallback_total",
+				Help: "Total requests evaluated using local in-memory rate limiter fallback because Redis was unavailable",
+			},
+		),
 	}
 	reg.MustRegister(
 		m.RequestsTotal,
@@ -96,6 +104,7 @@ func NewGatewayMetrics(reg prometheus.Registerer) *GatewayMetrics {
 		m.ActiveRequests,
 		m.TestSubmissionsTotal,
 		m.TestSubmissionsFailed,
+		m.RateLimiterFallback,
 	)
 	return m
 }
@@ -129,6 +138,70 @@ func (s *Server) MetricsMiddleware() gin.HandlerFunc {
 	}
 }
 
+func minPositive(a, b int) int {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 {
+		return a
+	}
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func (s *Server) effectiveTestValidationLimits() validate.Limits {
+	cfg := ensureConfigDefaults(s.cfg)
+	maxReq := minPositive(cfg.MaxRequests, cfg.AnonymousMaxRequestsPerTest)
+	maxConc := minPositive(cfg.MaxConcurrency, cfg.AnonymousMaxConcurrency)
+	maxTimeoutMs := minPositive(cfg.MaxTimeoutMs, cfg.AnonymousMaxTestDurationSecs*1000)
+	defTimeoutMs := minPositive(cfg.DefaultTimeoutMs, maxTimeoutMs)
+
+	return validate.Limits{
+		MaxRequests:         maxReq,
+		MaxConcurrency:      maxConc,
+		DefaultTimeoutMs:    defTimeoutMs,
+		MaxTimeoutMs:        maxTimeoutMs,
+		MaxBodyBytes:        cfg.MaxBodyBytes,
+		AllowPrivateTargets: cfg.AllowPrivateTargets,
+	}
+}
+
+func (s *Server) quotaPolicy() QuotaPolicy {
+	cfg := ensureConfigDefaults(s.cfg)
+	maxActive := cfg.AnonymousMaxActiveTests
+	if maxActive <= 0 {
+		maxActive = 1
+	}
+	maxHourly := cfg.AnonymousMaxTestsPerHour
+	if maxHourly <= 0 {
+		maxHourly = 10
+	}
+	maxBulkHourly := cfg.AnonymousMaxBulkTestsPerHour
+	if maxBulkHourly <= 0 {
+		maxBulkHourly = 3
+	}
+	maxBulkItems := cfg.AnonymousMaxBulkItems
+	if maxBulkItems <= 0 {
+		maxBulkItems = 5
+	}
+	return QuotaPolicy{
+		MaxActiveTests:    maxActive,
+		MaxTestsPerHour:   maxHourly,
+		MaxBulkTestsHour:  maxBulkHourly,
+		MaxBulkItems:      maxBulkItems,
+		StaleRunningAfter: 15 * time.Minute,
+	}
+}
+
+func (s *Server) rateLimitPerMin() int {
+	if s != nil && s.cfg != nil && s.cfg.AnonymousRateLimitPerMin > 0 {
+		return s.cfg.AnonymousRateLimitPerMin
+	}
+	return 30
+}
+
 type createTestPayload struct {
 	TestName      string            `json:"test_name"`
 	URL           string            `json:"url"`
@@ -143,6 +216,13 @@ type createTestPayload struct {
 
 func (s *Server) CreateTest(c *gin.Context) {
 	s.metrics.TestSubmissionsTotal.Inc()
+
+	sessionID, ok := sessionIDFromContext(c)
+	if !ok {
+		s.metrics.TestSubmissionsFailed.WithLabelValues("unauthorized").Inc()
+		writeAPIError(c, http.StatusUnauthorized, "SESSION_REQUIRED", "Valid anonymous session is required")
+		return
+	}
 
 	var raw createTestPayload
 	if err := c.ShouldBindJSON(&raw); err != nil {
@@ -165,14 +245,7 @@ func (s *Server) CreateTest(c *gin.Context) {
 		Requests:    reqCount,
 		Concurrency: raw.Concurrency,
 		TimeoutMs:   raw.TimeoutMs,
-	}, validate.Limits{
-		MaxRequests:         s.cfg.MaxRequests,
-		MaxConcurrency:      s.cfg.MaxConcurrency,
-		DefaultTimeoutMs:    s.cfg.DefaultTimeoutMs,
-		MaxTimeoutMs:        s.cfg.MaxTimeoutMs,
-		MaxBodyBytes:        s.cfg.MaxBodyBytes,
-		AllowPrivateTargets: s.cfg.AllowPrivateTargets,
-	})
+	}, s.effectiveTestValidationLimits())
 	if err != nil {
 		s.metrics.TestSubmissionsFailed.WithLabelValues("validation_error").Inc()
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -191,6 +264,7 @@ func (s *Server) CreateTest(c *gin.Context) {
 	job := contracts.LoadTestJob{
 		Version:     contracts.ContractVersion,
 		TestID:      testID,
+		SessionID:   sessionID,
 		TestName:    clean.TestName,
 		URL:         clean.URL,
 		Method:      clean.Method,
@@ -210,7 +284,17 @@ func (s *Server) CreateTest(c *gin.Context) {
 	}
 
 	ownerID := "req-" + testID[:8]
-	if err := s.store.CreateTestWithOutbox(c.Request.Context(), job, s.cfg.KafkaJobsTopic, payloadBytes, ownerID); err != nil {
+	if err := s.store.CreateTestWithQuotaAndOutbox(c.Request.Context(), sessionID, s.quotaPolicy(), job, s.cfg.KafkaJobsTopic, payloadBytes, ownerID); err != nil {
+		var qErr *QuotaError
+		if errors.As(err, &qErr) {
+			s.metrics.TestSubmissionsFailed.WithLabelValues("quota_exceeded").Inc()
+			status := http.StatusTooManyRequests
+			if qErr.Code == "SESSION_INVALID" {
+				status = http.StatusUnauthorized
+			}
+			writeAPIError(c, status, qErr.Code, qErr.Message)
+			return
+		}
 		s.metrics.TestSubmissionsFailed.WithLabelValues("db_error").Inc()
 		s.log.Error("failed to persist test in postgres", "error", err.Error())
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to store test"})
@@ -236,20 +320,22 @@ func (s *Server) CreateTest(c *gin.Context) {
 	}, cache.MetadataTTL)
 
 	// Publish to Kafka under our initial outbox lease; on error release to pending for relay retry.
-	pubCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
-	err = s.kafkaWriter.WriteMessages(pubCtx, kafka.Message{
-		Key:   []byte(testID),
-		Value: payloadBytes,
-	})
-	cancel()
-
 	queuedViaOutbox := false
-	if err != nil {
-		queuedViaOutbox = true
-		_ = s.store.ReleaseOutboxOnError(c.Request.Context(), testID, ownerID, err.Error(), 2*time.Second)
-		s.log.Warn("initial kafka publish failed; outbox relay will retry", "test_id", testID, "error", err.Error())
-	} else {
-		_ = s.store.MarkOutboxPublished(c.Request.Context(), testID, ownerID)
+	if s.kafkaWriter != nil {
+		pubCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		err = s.kafkaWriter.WriteMessages(pubCtx, kafka.Message{
+			Key:   []byte(testID),
+			Value: payloadBytes,
+		})
+		cancel()
+
+		if err != nil {
+			queuedViaOutbox = true
+			_ = s.store.ReleaseOutboxOnError(c.Request.Context(), testID, ownerID, err.Error(), 2*time.Second)
+			s.log.Warn("initial kafka publish failed; outbox relay will retry", "test_id", testID, "error", err.Error())
+		} else {
+			_ = s.store.MarkOutboxPublished(c.Request.Context(), testID, ownerID)
+		}
 	}
 
 	c.JSON(http.StatusAccepted, gin.H{
@@ -262,9 +348,14 @@ func (s *Server) CreateTest(c *gin.Context) {
 }
 
 func (s *Server) ListTests(c *gin.Context) {
+	sessionID, ok := sessionIDFromContext(c)
+	if !ok {
+		writeAPIError(c, http.StatusUnauthorized, "SESSION_REQUIRED", "Valid anonymous session is required")
+		return
+	}
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "20"))
-	resp, err := s.store.ListTests(c.Request.Context(), ListTestsQuery{
+	resp, err := s.store.ListTests(c.Request.Context(), sessionID, ListTestsQuery{
 		Search: c.Query("search"),
 		Status: c.Query("status"),
 		Sort:   c.DefaultQuery("sort", "newest"),
@@ -280,12 +371,17 @@ func (s *Server) ListTests(c *gin.Context) {
 }
 
 func (s *Server) GetTest(c *gin.Context) {
+	sessionID, ok := sessionIDFromContext(c)
+	if !ok {
+		writeAPIError(c, http.StatusUnauthorized, "SESSION_REQUIRED", "Valid anonymous session is required")
+		return
+	}
 	id := c.Param("id")
 	if !contracts.IsValidUUID(id) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid test id"})
 		return
 	}
-	rec, err := s.store.GetTestByID(c.Request.Context(), id)
+	rec, err := s.store.GetTestByID(c.Request.Context(), id, sessionID)
 	if err != nil {
 		s.log.Error("get test failed", "test_id", id, "error", err.Error())
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to retrieve test"})
@@ -299,9 +395,26 @@ func (s *Server) GetTest(c *gin.Context) {
 }
 
 func (s *Server) GetTestStatus(c *gin.Context) {
+	sessionID, ok := sessionIDFromContext(c)
+	if !ok {
+		writeAPIError(c, http.StatusUnauthorized, "SESSION_REQUIRED", "Valid anonymous session is required")
+		return
+	}
 	id := c.Param("id")
 	if !contracts.IsValidUUID(id) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid test id"})
+		return
+	}
+
+	// PostgreSQL is authoritative for ownership; verify ownership BEFORE touching Redis.
+	owned, err := s.store.TestBelongsToSession(c.Request.Context(), id, sessionID)
+	if err != nil {
+		s.log.Error("get test ownership check failed", "test_id", id, "error", err.Error())
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to retrieve test status"})
+		return
+	}
+	if !owned {
+		c.JSON(http.StatusNotFound, gin.H{"error": "test not found"})
 		return
 	}
 
@@ -322,7 +435,7 @@ func (s *Server) GetTestStatus(c *gin.Context) {
 		return
 	}
 
-	rec, err := s.store.GetTestByID(c.Request.Context(), id)
+	rec, err := s.store.GetTestByID(c.Request.Context(), id, sessionID)
 	if err != nil {
 		s.log.Error("get test status fallback failed", "test_id", id, "error", err.Error())
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to retrieve test status"})
@@ -362,9 +475,25 @@ func (s *Server) GetTestStatus(c *gin.Context) {
 }
 
 func (s *Server) GetTestResults(c *gin.Context) {
+	sessionID, ok := sessionIDFromContext(c)
+	if !ok {
+		writeAPIError(c, http.StatusUnauthorized, "SESSION_REQUIRED", "Valid anonymous session is required")
+		return
+	}
 	id := c.Param("id")
 	if !contracts.IsValidUUID(id) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid test id"})
+		return
+	}
+
+	owned, err := s.store.TestBelongsToSession(c.Request.Context(), id, sessionID)
+	if err != nil {
+		s.log.Error("get test results ownership check failed", "test_id", id, "error", err.Error())
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to retrieve test results"})
+		return
+	}
+	if !owned {
+		c.JSON(http.StatusNotFound, gin.H{"error": "test not found"})
 		return
 	}
 
@@ -374,15 +503,14 @@ func (s *Server) GetTestResults(c *gin.Context) {
 		return
 	}
 
-	res, err := s.store.GetResultByTestID(c.Request.Context(), id)
+	res, err := s.store.GetResultByTestID(c.Request.Context(), id, sessionID)
 	if err != nil {
 		s.log.Error("get test results failed", "test_id", id, "error", err.Error())
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to retrieve test results"})
 		return
 	}
 	if res == nil {
-		// Check whether test itself exists
-		rec, err := s.store.GetTestByID(c.Request.Context(), id)
+		rec, err := s.store.GetTestByID(c.Request.Context(), id, sessionID)
 		if err != nil || rec == nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "test not found"})
 			return
@@ -396,13 +524,18 @@ func (s *Server) GetTestResults(c *gin.Context) {
 }
 
 func (s *Server) CancelTest(c *gin.Context) {
+	sessionID, ok := sessionIDFromContext(c)
+	if !ok {
+		writeAPIError(c, http.StatusUnauthorized, "SESSION_REQUIRED", "Valid anonymous session is required")
+		return
+	}
 	id := c.Param("id")
 	if !contracts.IsValidUUID(id) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid test id"})
 		return
 	}
 
-	rec, updated, err := s.store.CancelTest(c.Request.Context(), id)
+	rec, updated, err := s.store.CancelTest(c.Request.Context(), id, sessionID)
 	if err != nil {
 		s.log.Error("cancel test failed", "test_id", id, "error", err.Error())
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to cancel test"})
@@ -432,8 +565,43 @@ func (s *Server) CancelTest(c *gin.Context) {
 	})
 }
 
+func (s *Server) DeleteTest(c *gin.Context) {
+	sessionID, ok := sessionIDFromContext(c)
+	if !ok {
+		writeAPIError(c, http.StatusUnauthorized, "SESSION_REQUIRED", "Valid anonymous session is required")
+		return
+	}
+	id := c.Param("id")
+	if !contracts.IsValidUUID(id) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid test id"})
+		return
+	}
+
+	deleted, err := s.store.DeleteTest(c.Request.Context(), id, sessionID)
+	if err != nil {
+		s.log.Error("delete test failed", "test_id", id, "error", err.Error())
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete test"})
+		return
+	}
+	if !deleted {
+		c.JSON(http.StatusNotFound, gin.H{"error": "test not found"})
+		return
+	}
+
+	s.cache.InvalidateTest(c.Request.Context(), id)
+	c.JSON(http.StatusOK, gin.H{
+		"deleted": true,
+		"test_id": id,
+	})
+}
+
 func (s *Server) GetSummary(c *gin.Context) {
-	summary, err := s.store.GetSummary(c.Request.Context())
+	sessionID, ok := sessionIDFromContext(c)
+	if !ok {
+		writeAPIError(c, http.StatusUnauthorized, "SESSION_REQUIRED", "Valid anonymous session is required")
+		return
+	}
+	summary, err := s.store.GetSummary(c.Request.Context(), sessionID)
 	if err != nil {
 		s.log.Error("get summary failed", "error", err.Error())
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load dashboard summary"})
@@ -443,20 +611,34 @@ func (s *Server) GetSummary(c *gin.Context) {
 }
 
 func (s *Server) GetConfig(c *gin.Context) {
+	limits := s.effectiveTestValidationLimits()
+	quota := s.quotaPolicy()
 	c.JSON(http.StatusOK, gin.H{
-		"max_requests":          s.cfg.MaxRequests,
-		"max_concurrency":       s.cfg.MaxConcurrency,
-		"default_timeout_ms":    s.cfg.DefaultTimeoutMs,
-		"max_timeout_ms":        s.cfg.MaxTimeoutMs,
-		"max_body_bytes":        s.cfg.MaxBodyBytes,
-		"allow_private_targets": s.cfg.AllowPrivateTargets,
-		"allow_3xx_success":     s.cfg.Allow3xxSuccess,
-		"supported_methods":     []string{"GET", "POST", "PUT", "PATCH", "DELETE"},
+		"max_requests":                         limits.MaxRequests,
+		"max_concurrency":                      limits.MaxConcurrency,
+		"default_timeout_ms":                   limits.DefaultTimeoutMs,
+		"max_timeout_ms":                       limits.MaxTimeoutMs,
+		"max_body_bytes":                       limits.MaxBodyBytes,
+		"allow_private_targets":                limits.AllowPrivateTargets,
+		"allow_3xx_success":                    s.cfg.Allow3xxSuccess,
+		"supported_methods":                    []string{"GET", "POST", "PUT", "PATCH", "DELETE"},
+		"anonymous_max_active_tests":           quota.MaxActiveTests,
+		"anonymous_max_tests_per_hour":         quota.MaxTestsPerHour,
+		"anonymous_max_bulk_tests_per_hour":    quota.MaxBulkTestsHour,
+		"anonymous_max_bulk_items":             quota.MaxBulkItems,
+		"anonymous_max_requests_per_test":      limits.MaxRequests,
+		"anonymous_max_concurrency":            limits.MaxConcurrency,
+		"anonymous_max_test_duration_seconds":  limits.MaxTimeoutMs / 1000,
 	})
 }
 
 func (s *Server) GetLegacyResults(c *gin.Context) {
-	items, err := s.store.GetLegacyResults(c.Request.Context(), 50)
+	sessionID, ok := sessionIDFromContext(c)
+	if !ok {
+		writeAPIError(c, http.StatusUnauthorized, "SESSION_REQUIRED", "Valid anonymous session is required")
+		return
+	}
+	items, err := s.store.GetLegacyResults(c.Request.Context(), sessionID, 50)
 	if err != nil {
 		s.log.Error("get legacy results failed", "error", err.Error())
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
@@ -474,12 +656,17 @@ type workspaceRequestPayload struct {
 }
 
 func (s *Server) ExecuteWorkspaceRequest(c *gin.Context) {
+	if _, ok := sessionIDFromContext(c); !ok {
+		writeAPIError(c, http.StatusUnauthorized, "SESSION_REQUIRED", "Valid anonymous session is required")
+		return
+	}
 	var req workspaceRequestPayload
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON request body"})
 		return
 	}
 
+	limits := s.effectiveTestValidationLimits()
 	clean, err := validate.ValidateTestInput(c.Request.Context(), validate.TestInput{
 		URL:         req.URL,
 		Method:      req.Method,
@@ -491,10 +678,10 @@ func (s *Server) ExecuteWorkspaceRequest(c *gin.Context) {
 	}, validate.Limits{
 		MaxRequests:         1,
 		MaxConcurrency:      1,
-		DefaultTimeoutMs:    s.cfg.DefaultTimeoutMs,
-		MaxTimeoutMs:        s.cfg.MaxTimeoutMs,
-		MaxBodyBytes:        s.cfg.MaxBodyBytes,
-		AllowPrivateTargets: s.cfg.AllowPrivateTargets,
+		DefaultTimeoutMs:    limits.DefaultTimeoutMs,
+		MaxTimeoutMs:        limits.MaxTimeoutMs,
+		MaxBodyBytes:        limits.MaxBodyBytes,
+		AllowPrivateTargets: limits.AllowPrivateTargets,
 	})
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -568,9 +755,26 @@ func (s *Server) ExecuteWorkspaceRequest(c *gin.Context) {
 }
 
 func (s *Server) ProxyAnalyze(c *gin.Context) {
+	sessionID, ok := sessionIDFromContext(c)
+	if !ok {
+		writeAPIError(c, http.StatusUnauthorized, "SESSION_REQUIRED", "Valid anonymous session is required")
+		return
+	}
 	testID := c.Param("test_id")
 	if !contracts.IsValidUUID(testID) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid test id"})
+		return
+	}
+
+	// Enforce anonymous session ownership BEFORE invoking the internal AI Analyzer service.
+	owned, err := s.store.TestBelongsToSession(c.Request.Context(), testID, sessionID)
+	if err != nil {
+		s.log.Error("analyze ownership check failed", "test_id", testID, "error", err.Error())
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to verify test ownership"})
+		return
+	}
+	if !owned {
+		c.JSON(http.StatusNotFound, gin.H{"error": "test not found"})
 		return
 	}
 
@@ -587,6 +791,9 @@ func (s *Server) ProxyAnalyze(c *gin.Context) {
 		return
 	}
 	proxyReq.Header.Set("Content-Type", "application/json")
+	if s.cfg.InternalServiceSecret != "" {
+		proxyReq.Header.Set("X-Internal-Service-Key", s.cfg.InternalServiceSecret)
+	}
 
 	resp, err := s.aiClient.Do(proxyReq)
 	if err != nil {
@@ -656,7 +863,6 @@ func (s *Server) Ready(c *gin.Context) {
 
 	redisStatus := statusObj(redisErr)
 	if redisErr != nil {
-		// Redis has PostgreSQL fallback, so report degraded rather than failing readiness.
 		redisStatus = gin.H{"status": "degraded"}
 	}
 
