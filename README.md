@@ -93,7 +93,7 @@ Key environment variables:
 3. Inspect service health:
    ```bash
    docker compose ps
-   curl http://localhost:8080/health
+   curl http://localhost:8080/health  
    curl http://localhost:8080/ready
    ```
 4. Access the UIs:
