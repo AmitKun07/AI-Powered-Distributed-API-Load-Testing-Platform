@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, RefreshCw, Save, XCircle } from "lucide-react";
+import { CheckCircle2, RefreshCw, RotateCcw, Save, Shield, XCircle } from "lucide-react";
 import MainLayout from "@/components/layout/MainLayout";
 import { ErrorState, LoadingState } from "@/components/ui/States";
 import { getHealth, getPlatformConfig } from "@/services/api";
+import { useSession } from "@/contexts/useSession";
 import type { HealthResponse, PlatformConfig } from "@/types/api";
 
 function StatusPill({ up }: { up: boolean }) {
@@ -18,10 +19,12 @@ function StatusPill({ up }: { up: boolean }) {
 }
 
 export default function Settings() {
+  const { session, rotateSession } = useSession();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [config, setConfig] = useState<PlatformConfig | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [rotating, setRotating] = useState(false);
 
   const [defaultRequests, setDefaultRequests] = useState("100");
   const [defaultConcurrency, setDefaultConcurrency] = useState("10");
@@ -127,9 +130,52 @@ export default function Settings() {
           </section>
         ) : null}
 
+        <section className="rounded-lg border border-[#2a2a2a] bg-[#161616] p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <Shield className="h-4 w-4 text-[#F4793A]" /> Anonymous Browser Session
+              </h2>
+              <p className="mt-1 text-xs text-zinc-500">
+                Tests and bulk suites are scoped to your HttpOnly session cookie. Tokens are never stored in browser JS storage.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={rotating}
+              onClick={async () => {
+                setRotating(true);
+                try {
+                  await rotateSession();
+                } finally {
+                  setRotating(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded border border-[#333] bg-[#202020] px-3 py-1.5 text-xs text-zinc-200 hover:bg-[#2a2a2a] disabled:opacity-50"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              {rotating ? "Resetting…" : "Start New Session"}
+            </button>
+          </div>
+          {session && (
+            <dl className="mt-4 grid gap-3 text-xs sm:grid-cols-2">
+              <div className="rounded border border-[#242424] bg-[#121212] p-3">
+                <dt className="text-zinc-500">Session ID</dt>
+                <dd className="mt-1 font-semibold text-zinc-100">{session.sessionId}</dd>
+              </div>
+              <div className="rounded border border-[#242424] bg-[#121212] p-3">
+                <dt className="text-zinc-500">Expires At</dt>
+                <dd className="mt-1 font-semibold text-zinc-100">
+                  {new Date(session.expiresAt).toLocaleString()}
+                </dd>
+              </div>
+            </dl>
+          )}
+        </section>
+
         {config && (
           <section className="rounded-lg border border-[#2a2a2a] bg-[#161616] p-5">
-            <h2 className="mb-3 text-sm font-semibold text-zinc-100">Gateway Limits & Policy</h2>
+            <h2 className="mb-3 text-sm font-semibold text-zinc-100">Session Quotas & Gateway Limits</h2>
             <dl className="grid gap-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
               <div className="rounded border border-[#242424] bg-[#121212] p-3">
                 <dt className="text-zinc-500">Max Requests / Test</dt>

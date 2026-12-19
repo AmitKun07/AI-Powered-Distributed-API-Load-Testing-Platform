@@ -2,6 +2,7 @@ import { NavLink } from "react-router-dom";
 import {
   LayoutDashboard,
   Zap,
+  Layers,
   History,
   Send,
   Settings,
@@ -16,9 +17,10 @@ type SidebarProps = {
 const NAV_LINKS = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, description: "Overview & charts" },
   { to: "/load-test", label: "Load Test", icon: Zap, description: "Configure & run tests" },
+  { to: "/bulk-tests", label: "Bulk Suites", icon: Layers, description: "Batch target runs" },
   { to: "/results", label: "Results & History", icon: History, description: "Search & inspect runs" },
   { to: "/requests", label: "Request Workspace", icon: Send, description: "Single HTTP probe" },
-  { to: "/settings", label: "Settings", icon: Settings, description: "Health & defaults" },
+  { to: "/settings", label: "Settings", icon: Settings, description: "Health & session" },
 ];
 
 export default function Sidebar({ open, onClose }: SidebarProps) {

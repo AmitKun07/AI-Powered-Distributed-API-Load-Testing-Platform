@@ -26,6 +26,7 @@ export interface TestResultRecord {
 
 export interface TestRecord {
   test_id: string;
+  bulk_test_id?: string;
   test_name: string;
   url: string;
   method: HttpMethod;
@@ -106,7 +107,9 @@ export interface DashboardSummary {
   completed_tests: number;
   failed_tests: number;
   cancelled_tests: number;
+  total_requests_executed?: number;
   average_latency_ms: number;
+  p95_latency_ms?: number;
   average_rps: number;
   average_error_rate: number;
   recent_tests: TestRecord[];
@@ -122,6 +125,59 @@ export interface PlatformConfig {
   allow_private_targets: boolean;
   allow_3xx_success: boolean;
   supported_methods: HttpMethod[];
+  anonymous_max_active_tests?: number;
+  anonymous_max_tests_per_hour?: number;
+  anonymous_max_bulk_tests_per_hour?: number;
+  anonymous_max_bulk_items?: number;
+  anonymous_max_requests_per_test?: number;
+  anonymous_max_concurrency?: number;
+  anonymous_max_test_duration_seconds?: number;
+}
+
+export interface AnonymousSessionMetadata {
+  valid?: boolean;
+  sessionId: string;
+  createdAt?: string;
+  expiresAt: string;
+  lastSeenAt?: string;
+  reused?: boolean;
+}
+
+export interface CreateBulkTestRequest {
+  name?: string;
+  tests: CreateTestRequest[];
+}
+
+export interface CreateBulkTestResponse {
+  bulk_test_id: string;
+  name: string;
+  status: string;
+  total_items: number;
+  test_ids: string[];
+  created_at: string;
+}
+
+export interface BulkTestRecord {
+  bulk_test_id: string;
+  name: string;
+  status: "queued" | "running" | "completed" | "partial" | "failed" | "cancelled";
+  total_items: number;
+  queued_items: number;
+  running_items: number;
+  completed_items: number;
+  failed_items: number;
+  cancelled_items: number;
+  created_at: string;
+  updated_at: string;
+  tests?: TestRecord[];
+}
+
+export interface ListBulkTestsResponse {
+  items: BulkTestRecord[];
+  total: number;
+  page: number;
+  limit: number;
+  total_pages: number;
 }
 
 export interface DependencyHealth {

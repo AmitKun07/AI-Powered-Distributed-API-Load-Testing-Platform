@@ -15,6 +15,7 @@ import {
   getTestStatus,
   triggerAIAnalysis,
 } from "@/services/api";
+import { useSession } from "@/contexts/useSession";
 import type {
   AIAnalysisResponse,
   CreateTestRequest,
@@ -50,6 +51,7 @@ function loadDefaults(): { requests: string; concurrency: string; timeoutMs: str
 export default function LoadTestPage() {
   const location = useLocation();
   const navigate = useNavigate();
+  const { ready: sessionReady } = useSession();
   const retryConfig = (location.state as { retryConfig?: Partial<CreateTestRequest> } | null)?.retryConfig;
   const defaults = loadDefaults();
 
@@ -306,7 +308,8 @@ export default function LoadTestPage() {
           </div>
           {config && (
             <div className="rounded border border-[#2a2a2a] bg-[#161616] px-3 py-1.5 text-[11px] text-zinc-400">
-              Limits: max {config.max_requests.toLocaleString()} reqs · {config.max_concurrency} concurrency · {config.max_timeout_ms / 1000}s timeout
+              Limits: max {config.max_requests.toLocaleString()} reqs · {config.max_concurrency} concurrency · {config.max_timeout_ms / 1000}s timeout ·{" "}
+              {config.anonymous_max_active_tests ?? 1} active / {config.anonymous_max_tests_per_hour ?? 10} hourly
               {config.allow_private_targets ? " · local targets allowed" : " · private IPs blocked"}
             </div>
           )}
@@ -469,11 +472,11 @@ export default function LoadTestPage() {
           <div className="flex justify-end">
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || !sessionReady}
               className="inline-flex items-center gap-2 rounded bg-[#F4793A] px-5 py-2.5 text-xs font-bold text-white shadow hover:bg-[#e5682e] disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5" />
-              {submitting ? "Queueing Load Test…" : "Start Load Test"}
+              {submitting ? "Queueing Load Test…" : !sessionReady ? "Initializing Session…" : "Start Load Test"}
             </button>
           </div>
         </form>

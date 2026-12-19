@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { RotateCcw, Search, Sparkles, ChevronLeft, ChevronRight, ExternalLink } from "lucide-react";
+import { RotateCcw, Search, Sparkles, ChevronLeft, ChevronRight, ExternalLink, Trash2 } from "lucide-react";
 import MainLayout from "@/components/layout/MainLayout";
 import { EmptyState, ErrorState, LoadingState, StatusBadge } from "@/components/ui/States";
 import { formatMs } from "@/lib/utils";
-import { listTests } from "@/services/api";
+import { deleteTest, listTests } from "@/services/api";
+import { useSession } from "@/contexts/useSession";
 import type { ListTestsResponse, TestRecord } from "@/types/api";
 
 export default function ResultsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
+  const { ready: sessionReady, initializing: sessionLoading, session } = useSession();
+  const sessionId = session?.sessionId || null;
 
   const [search, setSearch] = useState(searchParams.get("search") || "");
   const [status, setStatus] = useState(searchParams.get("status") || "all");
@@ -19,8 +22,10 @@ export default function ResultsPage() {
   const [data, setData] = useState<ListTestsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const fetchList = useCallback(async () => {
+    if (!sessionReady || !sessionId) return;
     setLoading(true);
     setError(null);
     try {
@@ -31,11 +36,30 @@ export default function ResultsPage() {
     } finally {
       setLoading(false);
     }
-  }, [search, status, sort, page]);
+  }, [sessionReady, sessionId, search, status, sort, page]);
 
   useEffect(() => {
-    fetchList();
-  }, [fetchList]);
+    setData(null);
+    if (sessionReady && sessionId) {
+      fetchList();
+    } else if (!sessionLoading) {
+      setLoading(false);
+    }
+  }, [sessionReady, sessionId, sessionLoading, fetchList]);
+
+  const handleDeleteTest = async (testId: string) => {
+    if (deletingId) return;
+    setDeletingId(testId);
+    setError(null);
+    try {
+      await deleteTest(testId);
+      await fetchList();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete test");
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   const applyFilterSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -228,6 +252,15 @@ export default function ResultsPage() {
                             className="rounded border border-[#333] p-1.5 text-zinc-400 hover:bg-[#252525] hover:text-zinc-100"
                           >
                             <ExternalLink className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingId === item.test_id}
+                            onClick={() => handleDeleteTest(item.test_id)}
+                            title="Delete Test"
+                            className="rounded border border-[#333] p-1.5 text-zinc-500 hover:border-red-500/40 hover:bg-red-950/30 hover:text-red-400 disabled:opacity-40"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
                           </button>
                         </div>
                       </td>

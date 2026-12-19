@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, RotateCcw, Square } from "lucide-react";
+import { ArrowLeft, RotateCcw, Square, Trash2 } from "lucide-react";
 import MainLayout from "@/components/layout/MainLayout";
 import StatsCard from "@/features/dashboard/components/StatsCards";
 import MetricsList from "@/features/load-test/components/MetricsList";
@@ -9,10 +9,12 @@ import { ErrorState, LoadingState, StatusBadge } from "@/components/ui/States";
 import { formatMs } from "@/lib/utils";
 import {
   cancelTest,
+  deleteTest,
   getAIAnalysis,
   getTestById,
   triggerAIAnalysis,
 } from "@/services/api";
+import { useSession } from "@/contexts/useSession";
 import type { AIAnalysisResponse, TestRecord } from "@/types/api";
 
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled"]);
@@ -20,6 +22,8 @@ const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled"]);
 export default function TestDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const { ready: sessionReady, initializing: sessionLoading, session } = useSession();
+  const sessionId = session?.sessionId || null;
 
   const [test, setTest] = useState<TestRecord | null>(null);
   const [loading, setLoading] = useState(true);
@@ -29,6 +33,7 @@ export default function TestDetailPage() {
   const [analysisLoading, setAnalysisLoading] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   const mountedRef = useRef(true);
   const inFlightRef = useRef(false);
@@ -41,7 +46,7 @@ export default function TestDetailPage() {
   }, []);
 
   const fetchDetail = useCallback(async () => {
-    if (!id || inFlightRef.current) return;
+    if (!id || !sessionReady || !sessionId || inFlightRef.current) return;
     inFlightRef.current = true;
     try {
       const rec = await getTestById(id);
@@ -64,12 +69,18 @@ export default function TestDetailPage() {
       inFlightRef.current = false;
       if (mountedRef.current) setLoading(false);
     }
-  }, [id]);
+  }, [id, sessionReady, sessionId]);
 
   useEffect(() => {
-    setLoading(true);
-    fetchDetail();
-  }, [fetchDetail]);
+    setTest(null);
+    setAnalysis(null);
+    if (sessionReady && sessionId) {
+      setLoading(true);
+      fetchDetail();
+    } else if (!sessionLoading) {
+      setLoading(false);
+    }
+  }, [sessionReady, sessionId, sessionLoading, fetchDetail]);
 
   useEffect(() => {
     if (!test || TERMINAL_STATUSES.has(test.status)) return;
@@ -124,6 +135,20 @@ export default function TestDetailPage() {
     });
   };
 
+  const handleDelete = async () => {
+    if (!id || deleting) return;
+    setDeleting(true);
+    try {
+      await deleteTest(id);
+      navigate("/results");
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : "Failed to delete test");
+        setDeleting(false);
+      }
+    }
+  };
+
   const statusDistEntries = test?.result
     ? Object.entries(test.result.status_code_distribution || {})
     : [];
@@ -172,6 +197,14 @@ export default function TestDetailPage() {
                 className="inline-flex items-center gap-1.5 rounded border border-[#333] bg-[#202020] px-3 py-1.5 text-xs text-zinc-200 hover:bg-[#2a2a2a]"
               >
                 <RotateCcw className="h-3.5 w-3.5" /> Retry Config
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={handleDelete}
+                className="inline-flex items-center gap-1.5 rounded border border-red-500/30 bg-[#202020] px-3 py-1.5 text-xs text-red-300 hover:bg-red-950/30 disabled:opacity-40"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> {deleting ? "Deleting…" : "Delete"}
               </button>
             </div>
           )}
