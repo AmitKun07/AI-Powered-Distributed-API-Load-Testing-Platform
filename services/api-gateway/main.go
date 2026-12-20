@@ -154,6 +154,17 @@ func buildRouter(srv *Server) *gin.Engine {
 	router.Use(gin.Recovery())
 	router.Use(srv.MetricsMiddleware())
 
+	// Trust X-Forwarded-For exclusively from configured reverse proxies (e.g., Caddy Docker subnet).
+	var trusted []string
+	if srv.cfg != nil {
+		for _, p := range srv.cfg.TrustedProxies {
+			if p != "" && p != "none" {
+				trusted = append(trusted, p)
+			}
+		}
+	}
+	_ = router.SetTrustedProxies(trusted)
+
 	router.GET("/live", srv.Live)
 	router.GET("/healthz", srv.Live)
 	router.GET("/health", srv.Health)
@@ -161,15 +172,15 @@ func buildRouter(srv *Server) *gin.Engine {
 	router.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
 	// Backward-compatible legacy routes also enforce anonymous session ownership and CSRF origin rules.
-	router.POST("/test", srv.RequireAnonymousSession(), srv.RequireCSRFOrigin(), srv.RateLimitMiddleware("create_test", srv.rateLimitPerMin), srv.CreateTest)
+	router.POST("/test", srv.RequireAnonymousSession(), srv.RequireCSRFOrigin(), srv.IPRateLimitMiddleware("create_test_ip", srv.ipRateLimitPerMin), srv.RateLimitMiddleware("create_test", srv.rateLimitPerMin), srv.CreateTest)
 	router.GET("/results", srv.RequireAnonymousSession(), srv.GetLegacyResults)
 
 	v1 := router.Group("/api/v1")
 	{
 		v1.GET("/config", srv.GetConfig)
 
-		// Anonymous session lifecycle
-		v1.POST("/session/anonymous", srv.RequireCSRFOrigin(), srv.CreateAnonymousSession)
+		// Anonymous session lifecycle (IP rate-limited on creation to prevent session-minting bypass)
+		v1.POST("/session/anonymous", srv.RequireCSRFOrigin(), srv.IPRateLimitMiddleware("session_create", srv.sessionCreateRateLimitPerMin), srv.CreateAnonymousSession)
 		v1.GET("/session", srv.GetSession)
 		v1.DELETE("/session", srv.RequireCSRFOrigin(), srv.DeleteSession)
 
@@ -177,7 +188,7 @@ func buildRouter(srv *Server) *gin.Engine {
 		authed := v1.Group("")
 		authed.Use(srv.RequireAnonymousSession(), srv.RequireCSRFOrigin())
 		{
-			authed.POST("/tests", srv.RateLimitMiddleware("create_test", srv.rateLimitPerMin), srv.CreateTest)
+			authed.POST("/tests", srv.IPRateLimitMiddleware("create_test_ip", srv.ipRateLimitPerMin), srv.RateLimitMiddleware("create_test", srv.rateLimitPerMin), srv.CreateTest)
 			authed.GET("/tests", srv.ListTests)
 			authed.GET("/tests/:id", srv.GetTest)
 			authed.GET("/tests/:id/status", srv.GetTestStatus)
@@ -186,7 +197,7 @@ func buildRouter(srv *Server) *gin.Engine {
 			authed.POST("/tests/:id/cancel", srv.CancelTest)
 			authed.DELETE("/tests/:id", srv.DeleteTest)
 
-			authed.POST("/bulk-tests", srv.RateLimitMiddleware("create_bulk", srv.rateLimitPerMin), srv.CreateBulkTest)
+			authed.POST("/bulk-tests", srv.IPRateLimitMiddleware("create_bulk_ip", srv.ipRateLimitPerMin), srv.RateLimitMiddleware("create_bulk", srv.rateLimitPerMin), srv.CreateBulkTest)
 			authed.GET("/bulk-tests", srv.ListBulkTestsHandler)
 			authed.GET("/bulk-tests/:id", srv.GetBulkTestHandler)
 			authed.POST("/bulk-tests/:id/cancel", srv.CancelBulkTestHandler)
@@ -195,7 +206,7 @@ func buildRouter(srv *Server) *gin.Engine {
 			authed.GET("/summary", srv.GetSummary)
 			authed.POST("/request", srv.RateLimitMiddleware("workspace_req", srv.rateLimitPerMin), srv.ExecuteWorkspaceRequest)
 
-			authed.POST("/analyze/:test_id", srv.RateLimitMiddleware("ai_analyze", srv.rateLimitPerMin), srv.ProxyAnalyze)
+			authed.POST("/analyze/:test_id", srv.IPRateLimitMiddleware("ai_analyze_ip", srv.ipRateLimitPerMin), srv.RateLimitMiddleware("ai_analyze", srv.rateLimitPerMin), srv.ProxyAnalyze)
 			authed.GET("/analyze/:test_id", srv.ProxyAnalyze)
 		}
 	}

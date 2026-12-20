@@ -61,6 +61,15 @@ test("loadConfig normalizes localhost inside Docker and preserves external URLs"
     RUNNING_IN_DOCKER: "true",
   });
   assert.equal(extCfg.databaseUrl, "postgres://admin:pass@db.external.io:5432/prod");
+
+  assert.throws(() =>
+    loadConfig({
+      APP_ENV: "production",
+      DATABASE_URL: "postgres://loadtest_prod:secret@postgres:5432/loadtest",
+      GEMINI_API_KEY: "your_gemini_api_key_here",
+      INTERNAL_SERVICE_SECRET: "strong-secret",
+    })
+  );
 });
 
 test("validateAnalysisPayload rejects invalid payloads and accepts structured JSON", () => {
@@ -221,7 +230,8 @@ test("AI analyzer returns error when Gemini fails and when test is missing", asy
     const failRes = await fetch(`${srv2.baseUrl}/api/v1/analyze/${VALID_UUID}`, { method: "POST" });
     assert.equal(failRes.status, 502);
     const body = await failRes.json();
-    assert.match(body.error, /Gemini/i);
+    assert.match(body.error, /upstream error/i);
+    assert.doesNotMatch(body.error, /quota exceeded/i);
   } finally {
     srv2.server.close();
   }

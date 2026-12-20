@@ -90,12 +90,39 @@ func (rl *SessionRateLimiter) allowLocal(key string, limit int) (bool, int, int6
 }
 
 func (s *Server) RateLimitMiddleware(bucket string, limitFn func() int) gin.HandlerFunc {
+	return s.scopedRateLimitMiddleware(bucket, limitFn, func(c *gin.Context) (string, bool) {
+		sessionID, ok := sessionIDFromContext(c)
+		if !ok {
+			return "", false
+		}
+		return fmt.Sprintf("ratelimit:session:%s:%s", sessionID, bucket), true
+	}, "Too many requests from this session; please retry shortly.")
+}
+
+// IPRateLimitMiddleware enforces per-client-IP fixed-window rate limits using Gin's
+// ClientIP() (which honors X-Forwarded-For only from configured TRUSTED_PROXIES).
+func (s *Server) IPRateLimitMiddleware(bucket string, limitFn func() int) gin.HandlerFunc {
+	return s.scopedRateLimitMiddleware(bucket, limitFn, func(c *gin.Context) (string, bool) {
+		ip := c.ClientIP()
+		if ip == "" {
+			return "", false
+		}
+		return fmt.Sprintf("ratelimit:ip:%s:%s", ip, bucket), true
+	}, "Too many requests from this IP address; please retry shortly.")
+}
+
+func (s *Server) scopedRateLimitMiddleware(
+	_ string,
+	limitFn func() int,
+	keyFn func(*gin.Context) (string, bool),
+	exceededMsg string,
+) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if s.rateLimiter == nil {
 			c.Next()
 			return
 		}
-		sessionID, ok := sessionIDFromContext(c)
+		key, ok := keyFn(c)
 		if !ok {
 			c.Next()
 			return
@@ -112,7 +139,6 @@ func (s *Server) RateLimitMiddleware(bucket string, limitFn func() int) gin.Hand
 
 		// Query Redis first at full distributed limit; if Redis is unavailable, either fail closed
 		// or enforce replica-divided local fallback limit so multi-replica deployments don't multiply quotas.
-		key := fmt.Sprintf("ratelimit:session:%s:%s", sessionID, bucket)
 		var (
 			allowed   bool
 			remaining int
@@ -146,7 +172,7 @@ func (s *Server) RateLimitMiddleware(bucket string, limitFn func() int) gin.Hand
 				retryAfterSec = 1
 			}
 			c.Header("Retry-After", strconv.FormatInt(retryAfterSec, 10))
-			writeAPIError(c, http.StatusTooManyRequests, "RATE_LIMIT_EXCEEDED", "Too many requests from this session; please retry shortly.")
+			writeAPIError(c, http.StatusTooManyRequests, "RATE_LIMIT_EXCEEDED", exceededMsg)
 			c.Abort()
 			return
 		}

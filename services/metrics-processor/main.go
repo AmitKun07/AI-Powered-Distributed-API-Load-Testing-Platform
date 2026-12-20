@@ -28,16 +28,16 @@ import (
 )
 
 type ProcessorMetrics struct {
-	MessagesConsumed   prometheus.Counter
-	MessagesPersisted  prometheus.Counter
-	ProcessingFailures prometheus.Counter
-	DBInsertFailures   prometheus.Counter
-	KafkaErrors        prometheus.Counter
-	KafkaRetries       prometheus.Counter
-	KafkaDLQTotal      prometheus.Counter
-	KafkaDLQFailures   prometheus.Counter
+	MessagesConsumed    prometheus.Counter
+	MessagesPersisted   prometheus.Counter
+	ProcessingFailures  prometheus.Counter
+	DBInsertFailures    prometheus.Counter
+	KafkaErrors         prometheus.Counter
+	KafkaRetries        prometheus.Counter
+	KafkaDLQTotal       prometheus.Counter
+	KafkaDLQFailures    prometheus.Counter
 	DuplicatesPrevented prometheus.Counter
-	ProcessingDuration prometheus.Histogram
+	ProcessingDuration  prometheus.Histogram
 }
 
 func NewProcessorMetrics(reg prometheus.Registerer) *ProcessorMetrics {

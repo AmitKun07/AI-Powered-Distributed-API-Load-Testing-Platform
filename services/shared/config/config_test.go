@@ -70,3 +70,42 @@ func TestLoadFromLookup_MissingDatabaseConfig(t *testing.T) {
 		t.Fatalf("expected error when database configuration is missing")
 	}
 }
+
+func TestLoadFromLookup_ProductionSafetyGuards(t *testing.T) {
+	base := map[string]string{
+		"APP_ENV":                 "production",
+		"DATABASE_URL":            "postgres://loadtest_prod:strongpass@postgres:5432/loadtest?sslmode=disable",
+		"COOKIE_SECURE":           "true",
+		"INTERNAL_SERVICE_SECRET": "0123456789abcdef0123456789abcdef",
+		"FRONTEND_ORIGIN":         "https://loadtest.example.com",
+	}
+	lookup := func(m map[string]string) LookupFunc {
+		return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
+	}
+
+	if _, err := LoadFromLookup("api-gateway", lookup(base)); err != nil {
+		t.Fatalf("expected valid production config to pass, got %v", err)
+	}
+
+	insecureCookie := map[string]string{
+		"APP_ENV":                 "production",
+		"DATABASE_URL":            base["DATABASE_URL"],
+		"COOKIE_SECURE":           "false",
+		"INTERNAL_SERVICE_SECRET": base["INTERNAL_SERVICE_SECRET"],
+		"FRONTEND_ORIGIN":         base["FRONTEND_ORIGIN"],
+	}
+	if _, err := LoadFromLookup("api-gateway", lookup(insecureCookie)); err == nil {
+		t.Fatalf("expected error when COOKIE_SECURE=false in production")
+	}
+
+	defaultCreds := map[string]string{
+		"APP_ENV":                 "production",
+		"DATABASE_URL":            "postgres://admin:admin@postgres:5432/loadtest?sslmode=disable",
+		"COOKIE_SECURE":           "true",
+		"INTERNAL_SERVICE_SECRET": base["INTERNAL_SERVICE_SECRET"],
+		"FRONTEND_ORIGIN":         base["FRONTEND_ORIGIN"],
+	}
+	if _, err := LoadFromLookup("api-gateway", lookup(defaultCreds)); err == nil {
+		t.Fatalf("expected error when default admin:admin credentials are used in production")
+	}
+}

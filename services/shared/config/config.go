@@ -10,44 +10,50 @@ import (
 
 // Config holds validated runtime configuration shared across Go services.
 type Config struct {
-	ServiceName            string
-	ServerPort             string
-	MetricsPort            string
-	DatabaseURL            string
-	RedisURL               string
-	KafkaBrokers           []string
-	KafkaJobsTopic         string
-	KafkaMetricsTopic      string
-	KafkaJobsDLQTopic      string
-	KafkaMetricsDLQTopic   string
-	FrontendOrigins        []string
-	AIAnalyzerURL          string
-	WorkerConcurrencyLimit int
-	MaxRequests            int
-	MaxConcurrency         int
-	DefaultTimeoutMs       int
-	MaxTimeoutMs           int
-	MaxBodyBytes           int
-	AllowPrivateTargets          bool
-	Allow3xxSuccess              bool
-	RunningInDocker              bool
-	LogLevel                     string
-	AnonymousSessionTTLDays      int
-	CookieName                   string
-	CookieSecure                 bool
-	CookieSameSite               string
-	AnonymousMaxActiveTests      int
-	AnonymousMaxTestsPerHour     int
-	AnonymousMaxBulkTestsPerHour int
-	AnonymousMaxRequestsPerTest  int
-	AnonymousMaxConcurrency      int
-	AnonymousMaxTestDurationSecs int
-	AnonymousMaxBulkItems        int
-	AnonymousRateLimitPerMin     int
-	GatewayReplicas              int
-	RateLimitFailClosed          bool
-	TrustedProxies               []string
-	InternalServiceSecret        string
+	AppEnv                           string
+	ServiceName                      string
+	ServerPort                       string
+	MetricsPort                      string
+	DatabaseURL                      string
+	RedisURL                         string
+	KafkaBrokers                     []string
+	KafkaJobsTopic                   string
+	KafkaMetricsTopic                string
+	KafkaJobsDLQTopic                string
+	KafkaMetricsDLQTopic             string
+	FrontendOrigins                  []string
+	AIAnalyzerURL                    string
+	WorkerConcurrencyLimit           int
+	MaxRequests                      int
+	MaxConcurrency                   int
+	DefaultTimeoutMs                 int
+	MaxTimeoutMs                     int
+	MaxBodyBytes                     int
+	AllowPrivateTargets              bool
+	Allow3xxSuccess                  bool
+	RunningInDocker                  bool
+	LogLevel                         string
+	AnonymousSessionTTLDays          int
+	CookieName                       string
+	CookieSecure                     bool
+	CookieSameSite                   string
+	AnonymousMaxActiveTests          int
+	AnonymousMaxTestsPerHour         int
+	AnonymousMaxBulkTestsPerHour     int
+	AnonymousMaxRequestsPerTest      int
+	AnonymousMaxConcurrency          int
+	AnonymousMaxTestDurationSecs     int
+	AnonymousMaxBulkItems            int
+	AnonymousRateLimitPerMin         int
+	AnonymousSessionCreateRatePerMin int
+	IPRateLimitPerMin                int
+	GlobalMaxActiveTests             int
+	DisableNewTests                  bool
+	DisableAIAnalysis                bool
+	GatewayReplicas                  int
+	RateLimitFailClosed              bool
+	TrustedProxies                   []string
+	InternalServiceSecret            string
 }
 
 // LookupFunc abstracts environment variable lookup for deterministic testing.
@@ -208,6 +214,26 @@ func LoadFromLookup(serviceName string, lookup LookupFunc) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	anonSessionCreateRatePerMin, err := getInt("ANONYMOUS_SESSION_CREATE_RATE_PER_MIN", 10)
+	if err != nil {
+		return nil, err
+	}
+	ipRatePerMin, err := getInt("IP_RATE_LIMIT_PER_MIN", 60)
+	if err != nil {
+		return nil, err
+	}
+	globalMaxActive, err := getInt("GLOBAL_MAX_ACTIVE_TESTS", 10)
+	if err != nil {
+		return nil, err
+	}
+	disableNewTests, err := getBool("DISABLE_NEW_TESTS", false)
+	if err != nil {
+		return nil, err
+	}
+	disableAIAnalysis, err := getBool("DISABLE_AI_ANALYSIS", false)
+	if err != nil {
+		return nil, err
+	}
 	gatewayReplicas, err := getInt("GATEWAY_REPLICAS", 1)
 	if err != nil {
 		return nil, err
@@ -217,56 +243,100 @@ func LoadFromLookup(serviceName string, lookup LookupFunc) (*Config, error) {
 		return nil, err
 	}
 	trustedProxies := splitCSV(get("TRUSTED_PROXIES", "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"))
+	appEnv := strings.ToLower(get("APP_ENV", "development"))
+	internalSecret := get("INTERNAL_SERVICE_SECRET", "")
 
 	if workerLimit <= 0 || maxReq <= 0 || maxConc <= 0 || defaultTimeout <= 0 || maxTimeout < defaultTimeout || maxBody <= 0 {
 		return nil, fmt.Errorf("numeric limits (WORKER_CONCURRENCY_LIMIT, MAX_REQUESTS, MAX_CONCURRENCY, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, MAX_BODY_BYTES) must be positive and MAX_TIMEOUT_MS >= DEFAULT_TIMEOUT_MS")
 	}
-	if sessionTTLDays <= 0 || anonMaxActive <= 0 || anonMaxHourly <= 0 || anonMaxBulkHourly <= 0 || anonMaxReq <= 0 || anonMaxConc <= 0 || anonMaxDurSecs <= 0 || anonMaxBulkItems <= 0 || anonRatePerMin <= 0 || gatewayReplicas <= 0 {
+	if sessionTTLDays <= 0 || anonMaxActive <= 0 || anonMaxHourly <= 0 || anonMaxBulkHourly <= 0 || anonMaxReq <= 0 || anonMaxConc <= 0 || anonMaxDurSecs <= 0 || anonMaxBulkItems <= 0 || anonRatePerMin <= 0 || anonSessionCreateRatePerMin <= 0 || ipRatePerMin <= 0 || globalMaxActive <= 0 || gatewayReplicas <= 0 {
 		return nil, fmt.Errorf("anonymous session TTL, gateway replicas, and quota limits must be positive integers")
 	}
 
 	origins := splitCSV(get("FRONTEND_ORIGIN", "http://localhost:5173,http://localhost:3001,http://localhost:80"))
 
-	return &Config{
-		ServiceName:                  serviceName,
-		ServerPort:                   get("SERVER_PORT", "8080"),
-		MetricsPort:                  get("METRICS_PORT", defaultMetricsPort),
-		DatabaseURL:                  dbURL,
-		RedisURL:                     redisURL,
-		KafkaBrokers:                 brokers,
-		KafkaJobsTopic:               get("KAFKA_JOBS_TOPIC", "loadtest-jobs"),
-		KafkaMetricsTopic:            get("KAFKA_METRICS_TOPIC", "metrics"),
-		KafkaJobsDLQTopic:            get("KAFKA_JOBS_DLQ_TOPIC", "loadtest-jobs-dlq"),
-		KafkaMetricsDLQTopic:         get("KAFKA_METRICS_DLQ_TOPIC", "metrics-dlq"),
-		FrontendOrigins:              origins,
-		AIAnalyzerURL:                strings.TrimRight(get("AI_ANALYZER_URL", defaultAIURL), "/"),
-		WorkerConcurrencyLimit:       workerLimit,
-		MaxRequests:                  maxReq,
-		MaxConcurrency:               maxConc,
-		DefaultTimeoutMs:             defaultTimeout,
-		MaxTimeoutMs:                 maxTimeout,
-		MaxBodyBytes:                 maxBody,
-		AllowPrivateTargets:          allowPrivate,
-		Allow3xxSuccess:              allow3xx,
-		RunningInDocker:              inDocker,
-		LogLevel:                     strings.ToLower(get("LOG_LEVEL", "info")),
-		AnonymousSessionTTLDays:      sessionTTLDays,
-		CookieName:                   get("COOKIE_NAME", "anonymous_session"),
-		CookieSecure:                 cookieSecure,
-		CookieSameSite:               cookieSameSite,
-		AnonymousMaxActiveTests:      anonMaxActive,
-		AnonymousMaxTestsPerHour:     anonMaxHourly,
-		AnonymousMaxBulkTestsPerHour: anonMaxBulkHourly,
-		AnonymousMaxRequestsPerTest:  anonMaxReq,
-		AnonymousMaxConcurrency:      anonMaxConc,
-		AnonymousMaxTestDurationSecs: anonMaxDurSecs,
-		AnonymousMaxBulkItems:        anonMaxBulkItems,
-		AnonymousRateLimitPerMin:     anonRatePerMin,
-		GatewayReplicas:              gatewayReplicas,
-		RateLimitFailClosed:          rateLimitFailClosed,
-		TrustedProxies:               trustedProxies,
-		InternalServiceSecret:        get("INTERNAL_SERVICE_SECRET", ""),
-	}, nil
+	cfg := &Config{
+		AppEnv:                           appEnv,
+		ServiceName:                      serviceName,
+		ServerPort:                       get("SERVER_PORT", "8080"),
+		MetricsPort:                      get("METRICS_PORT", defaultMetricsPort),
+		DatabaseURL:                      dbURL,
+		RedisURL:                         redisURL,
+		KafkaBrokers:                     brokers,
+		KafkaJobsTopic:                   get("KAFKA_JOBS_TOPIC", "loadtest-jobs"),
+		KafkaMetricsTopic:                get("KAFKA_METRICS_TOPIC", "metrics"),
+		KafkaJobsDLQTopic:                get("KAFKA_JOBS_DLQ_TOPIC", "loadtest-jobs-dlq"),
+		KafkaMetricsDLQTopic:             get("KAFKA_METRICS_DLQ_TOPIC", "metrics-dlq"),
+		FrontendOrigins:                  origins,
+		AIAnalyzerURL:                    strings.TrimRight(get("AI_ANALYZER_URL", defaultAIURL), "/"),
+		WorkerConcurrencyLimit:           workerLimit,
+		MaxRequests:                      maxReq,
+		MaxConcurrency:                   maxConc,
+		DefaultTimeoutMs:                 defaultTimeout,
+		MaxTimeoutMs:                     maxTimeout,
+		MaxBodyBytes:                     maxBody,
+		AllowPrivateTargets:              allowPrivate,
+		Allow3xxSuccess:                  allow3xx,
+		RunningInDocker:                  inDocker,
+		LogLevel:                         strings.ToLower(get("LOG_LEVEL", "info")),
+		AnonymousSessionTTLDays:          sessionTTLDays,
+		CookieName:                       get("COOKIE_NAME", "anonymous_session"),
+		CookieSecure:                     cookieSecure,
+		CookieSameSite:                   cookieSameSite,
+		AnonymousMaxActiveTests:          anonMaxActive,
+		AnonymousMaxTestsPerHour:         anonMaxHourly,
+		AnonymousMaxBulkTestsPerHour:     anonMaxBulkHourly,
+		AnonymousMaxRequestsPerTest:      anonMaxReq,
+		AnonymousMaxConcurrency:          anonMaxConc,
+		AnonymousMaxTestDurationSecs:     anonMaxDurSecs,
+		AnonymousMaxBulkItems:            anonMaxBulkItems,
+		AnonymousRateLimitPerMin:         anonRatePerMin,
+		AnonymousSessionCreateRatePerMin: anonSessionCreateRatePerMin,
+		IPRateLimitPerMin:                ipRatePerMin,
+		GlobalMaxActiveTests:             globalMaxActive,
+		DisableNewTests:                  disableNewTests,
+		DisableAIAnalysis:                disableAIAnalysis,
+		GatewayReplicas:                  gatewayReplicas,
+		RateLimitFailClosed:              rateLimitFailClosed,
+		TrustedProxies:                   trustedProxies,
+		InternalServiceSecret:            internalSecret,
+	}
+	if err := validateProductionSafety(cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func validateProductionSafety(cfg *Config) error {
+	if cfg.AppEnv != "production" {
+		return nil
+	}
+	if parsedDB, err := url.Parse(cfg.DatabaseURL); err == nil && parsedDB.User != nil {
+		pass, _ := parsedDB.User.Password()
+		if parsedDB.User.Username() == "admin" && pass == "admin" {
+			return fmt.Errorf("production safety error: default admin/admin DATABASE_URL credentials are not allowed when APP_ENV=production")
+		}
+		if strings.Contains(pass, "replace_with_") {
+			return fmt.Errorf("production safety error: replace placeholder password in DATABASE_URL before starting in production")
+		}
+	}
+	if cfg.AllowPrivateTargets {
+		return fmt.Errorf("production safety error: ALLOW_PRIVATE_TARGETS must be false when APP_ENV=production")
+	}
+	if cfg.ServiceName == "api-gateway" {
+		if !cfg.CookieSecure {
+			return fmt.Errorf("production safety error: COOKIE_SECURE must be true when APP_ENV=production")
+		}
+		if cfg.InternalServiceSecret == "" || strings.Contains(cfg.InternalServiceSecret, "replace_with_") {
+			return fmt.Errorf("production safety error: INTERNAL_SERVICE_SECRET must be set to a strong secret when APP_ENV=production")
+		}
+		for _, origin := range cfg.FrontendOrigins {
+			if origin == "*" || !strings.HasPrefix(strings.ToLower(origin), "https://") {
+				return fmt.Errorf("production safety error: FRONTEND_ORIGIN must use exact https:// origins in production (got %q)", origin)
+			}
+		}
+	}
+	return nil
 }
 
 func resolveDatabaseURL(lookup LookupFunc, inDocker bool) (string, error) {

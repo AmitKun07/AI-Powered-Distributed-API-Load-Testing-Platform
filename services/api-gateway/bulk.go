@@ -111,6 +111,26 @@ func (s *Store) CreateBulkTestWithQuotaAndOutbox(
 			}
 		}
 
+		if quota.GlobalMaxActiveTests > 0 {
+			// Serialize global active-test admission across concurrent sessions and Gateway replicas.
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7249103841)`); err != nil {
+				return err
+			}
+			var globalActive int
+			if err := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM load_tests
+				WHERE status IN ('queued', 'running')
+			`).Scan(&globalActive); err != nil {
+				return err
+			}
+			if globalActive+len(specs) > quota.GlobalMaxActiveTests {
+				return &QuotaError{
+					Code:    "PLATFORM_CAPACITY_REACHED",
+					Message: "Platform is temporarily at maximum active load-test capacity; please retry shortly.",
+				}
+			}
+		}
+
 		if quota.MaxBulkTestsHour > 0 {
 			var hourlyBulk int
 			if err := tx.QueryRowContext(ctx, `
@@ -407,6 +427,10 @@ func (s *Store) DeleteBulkTest(ctx context.Context, bulkID, sessionID string) ([
 }
 
 func (s *Server) CreateBulkTest(c *gin.Context) {
+	if s.cfg != nil && s.cfg.DisableNewTests {
+		writeAPIError(c, http.StatusServiceUnavailable, "TESTS_TEMPORARILY_DISABLED", "New load tests are temporarily paused for maintenance. Existing history remains available.")
+		return
+	}
 	sessionID, ok := sessionIDFromContext(c)
 	if !ok {
 		writeAPIError(c, http.StatusUnauthorized, "SESSION_REQUIRED", "Valid anonymous session is required")

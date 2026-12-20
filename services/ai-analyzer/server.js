@@ -42,8 +42,14 @@ const server = app.listen(config.port, () => {
 
 async function shutdown() {
   console.log(JSON.stringify({ level: "info", service: "ai-analyzer", msg: "shutting down" }));
+  const forceTimer = setTimeout(() => {
+    console.error(JSON.stringify({ level: "error", service: "ai-analyzer", msg: "forced shutdown after timeout" }));
+    process.exit(1);
+  }, 10000);
+  forceTimer.unref();
   server.close(async () => {
     await pool.end();
+    clearTimeout(forceTimer);
     process.exit(0);
   });
 }

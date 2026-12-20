@@ -46,15 +46,29 @@ export function loadConfig(env = process.env) {
     throw new Error("Missing database configuration: set DATABASE_URL or DB_HOST/DB_USER/DB_NAME");
   }
 
+  const appEnv = String(env.APP_ENV || "development").trim().toLowerCase();
+  const geminiApiKey = (env.GEMINI_API_KEY || "").trim();
+  const internalServiceSecret = (env.INTERNAL_SERVICE_SECRET || "").trim();
+
+  if (appEnv === "production") {
+    if (!geminiApiKey || geminiApiKey.includes("replace_with_") || geminiApiKey === "your_gemini_api_key_here") {
+      throw new Error("Production safety error: GEMINI_API_KEY must be configured when APP_ENV=production");
+    }
+    if (!internalServiceSecret || internalServiceSecret.includes("replace_with_")) {
+      throw new Error("Production safety error: INTERNAL_SERVICE_SECRET must be configured when APP_ENV=production");
+    }
+  }
+
   return {
+    appEnv,
     port: Number(env.AI_ANALYZER_PORT || env.PORT || 5000),
     databaseUrl,
-    geminiApiKey: (env.GEMINI_API_KEY || "").trim(),
+    geminiApiKey,
     geminiModel: (env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim(),
     geminiFallbackModel: (env.GEMINI_FALLBACK_MODEL || "gemini-3.5-flash").trim(),
     geminiTimeoutMs: Number(env.GEMINI_TIMEOUT_MS || 25000),
     rateLimitWindowMs: Number(env.AI_RATE_LIMIT_WINDOW_MS || 60000),
     rateLimitMax: Number(env.AI_RATE_LIMIT_MAX || 15),
-    internalServiceSecret: (env.INTERNAL_SERVICE_SECRET || "").trim(),
+    internalServiceSecret,
   };
 }

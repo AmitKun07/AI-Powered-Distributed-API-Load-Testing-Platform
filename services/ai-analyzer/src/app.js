@@ -20,9 +20,22 @@ function createInternalAuthMiddleware(secret) {
 
 function createRateLimiter({ windowMs, max }) {
   const hits = new Map();
+  let lastSweep = Date.now();
   return function rateLimit(req, res, next) {
     const key = req.ip || "local";
     const now = Date.now();
+    // Periodically prune expired IP buckets to avoid unbounded memory growth.
+    if (now - lastSweep > windowMs || hits.size > 5000) {
+      for (const [k, timestamps] of hits.entries()) {
+        const active = timestamps.filter((ts) => now - ts < windowMs);
+        if (active.length === 0) {
+          hits.delete(k);
+        } else {
+          hits.set(k, active);
+        }
+      }
+      lastSweep = now;
+    }
     const entry = hits.get(key) || [];
     const recent = entry.filter((ts) => now - ts < windowMs);
     if (recent.length >= max) {
@@ -110,22 +123,32 @@ export function createApp({ pool, service, metrics, config }) {
       res.status(code).json({
         error:
           code === 503
-            ? err.message
+            ? "AI analysis service is temporarily unavailable"
             : code >= 500
-              ? "Gemini analysis failed: " + err.message
+              ? "AI analysis failed due to an upstream error"
               : err.message,
       });
     }
   });
 
-  // Legacy route alias
-  app.get("/analyze/:test_id", requireInternal, async (req, res) => {
+  // Legacy route alias (rate-limited to protect Gemini quota)
+  app.get("/analyze/:test_id", requireInternal, limiter, async (req, res) => {
     try {
       const data = await service.analyzeTest(req.params.test_id, { force: false });
       res.json(data);
     } catch (err) {
       const code = err.statusCode || 502;
-      res.status(code).json({ error: err.message });
+      if (code >= 500) {
+        console.error("AI analysis failed:", err.message);
+      }
+      res.status(code).json({
+        error:
+          code === 503
+            ? "AI analysis service is temporarily unavailable"
+            : code >= 500
+              ? "AI analysis failed due to an upstream error"
+              : err.message,
+      });
     }
   });
 

@@ -109,13 +109,14 @@ type DashboardSummary struct {
 	TimeSeries            []SummaryPoint `json:"time_series"`
 }
 
-// QuotaPolicy configures concurrency-safe per-session PostgreSQL limits.
+// QuotaPolicy configures concurrency-safe per-session and global PostgreSQL limits.
 type QuotaPolicy struct {
-	MaxActiveTests    int
-	MaxTestsPerHour   int
-	MaxBulkTestsHour  int
-	MaxBulkItems      int
-	StaleRunningAfter time.Duration
+	MaxActiveTests       int
+	MaxTestsPerHour      int
+	MaxBulkTestsHour     int
+	MaxBulkItems         int
+	GlobalMaxActiveTests int
+	StaleRunningAfter    time.Duration
 }
 
 // QuotaError represents an enforced server-side quota violation returned as HTTP 429.
@@ -280,6 +281,26 @@ func lockAndCheckSingleQuotaTx(ctx context.Context, tx *sql.Tx, sessionID string
 			return &QuotaError{
 				Code:    "SESSION_HOURLY_QUOTA_EXCEEDED",
 				Message: fmt.Sprintf("Hourly limit reached (%d tests per hour per session).", quota.MaxTestsPerHour),
+			}
+		}
+	}
+
+	if quota.GlobalMaxActiveTests > 0 {
+		// Serialize global active-test admission across concurrent sessions and Gateway replicas.
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7249103841)`); err != nil {
+			return err
+		}
+		var globalActive int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM load_tests
+			WHERE status IN ('queued', 'running')
+		`).Scan(&globalActive); err != nil {
+			return err
+		}
+		if globalActive >= quota.GlobalMaxActiveTests {
+			return &QuotaError{
+				Code:    "PLATFORM_CAPACITY_REACHED",
+				Message: "Platform is temporarily at maximum active load-test capacity; please retry shortly.",
 			}
 		}
 	}

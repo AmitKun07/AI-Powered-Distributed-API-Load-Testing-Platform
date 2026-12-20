@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -51,8 +52,13 @@ func NewSafeTransport(opts SafeClientOptions) *http.Transport {
 		KeepAlive: 30 * time.Second,
 	}
 
+	var proxyFunc func(*http.Request) (*url.URL, error)
+	if opts.AllowPrivateTargets {
+		proxyFunc = http.ProxyFromEnvironment
+	}
+
 	return &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 proxyFunc,
 		MaxIdleConns:          maxIdle,
 		MaxIdleConnsPerHost:   maxIdlePerHost,
 		IdleConnTimeout:       90 * time.Second,

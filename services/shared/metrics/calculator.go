@@ -18,7 +18,6 @@ type RequestOutcome struct {
 	ErrorReason string
 }
 
-
 func ClassifyHTTPStatus(statusCode int, allow3xxSuccess bool) (success bool, isRedirect bool) {
 	if statusCode >= 200 && statusCode < 300 {
 		return true, false

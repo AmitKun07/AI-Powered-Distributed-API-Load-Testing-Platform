@@ -186,12 +186,17 @@ func (s *Server) quotaPolicy() QuotaPolicy {
 	if maxBulkItems <= 0 {
 		maxBulkItems = 5
 	}
+	globalMaxActive := cfg.GlobalMaxActiveTests
+	if globalMaxActive <= 0 {
+		globalMaxActive = 10
+	}
 	return QuotaPolicy{
-		MaxActiveTests:    maxActive,
-		MaxTestsPerHour:   maxHourly,
-		MaxBulkTestsHour:  maxBulkHourly,
-		MaxBulkItems:      maxBulkItems,
-		StaleRunningAfter: 15 * time.Minute,
+		MaxActiveTests:       maxActive,
+		MaxTestsPerHour:      maxHourly,
+		MaxBulkTestsHour:     maxBulkHourly,
+		MaxBulkItems:         maxBulkItems,
+		GlobalMaxActiveTests: globalMaxActive,
+		StaleRunningAfter:    15 * time.Minute,
 	}
 }
 
@@ -200,6 +205,20 @@ func (s *Server) rateLimitPerMin() int {
 		return s.cfg.AnonymousRateLimitPerMin
 	}
 	return 30
+}
+
+func (s *Server) sessionCreateRateLimitPerMin() int {
+	if s != nil && s.cfg != nil && s.cfg.AnonymousSessionCreateRatePerMin > 0 {
+		return s.cfg.AnonymousSessionCreateRatePerMin
+	}
+	return 10
+}
+
+func (s *Server) ipRateLimitPerMin() int {
+	if s != nil && s.cfg != nil && s.cfg.IPRateLimitPerMin > 0 {
+		return s.cfg.IPRateLimitPerMin
+	}
+	return 60
 }
 
 type createTestPayload struct {
@@ -215,6 +234,10 @@ type createTestPayload struct {
 }
 
 func (s *Server) CreateTest(c *gin.Context) {
+	if s.cfg != nil && s.cfg.DisableNewTests {
+		writeAPIError(c, http.StatusServiceUnavailable, "TESTS_TEMPORARILY_DISABLED", "New load tests are temporarily paused for maintenance. Existing history remains available.")
+		return
+	}
 	s.metrics.TestSubmissionsTotal.Inc()
 
 	sessionID, ok := sessionIDFromContext(c)
@@ -614,21 +637,24 @@ func (s *Server) GetConfig(c *gin.Context) {
 	limits := s.effectiveTestValidationLimits()
 	quota := s.quotaPolicy()
 	c.JSON(http.StatusOK, gin.H{
-		"max_requests":                         limits.MaxRequests,
-		"max_concurrency":                      limits.MaxConcurrency,
-		"default_timeout_ms":                   limits.DefaultTimeoutMs,
-		"max_timeout_ms":                       limits.MaxTimeoutMs,
-		"max_body_bytes":                       limits.MaxBodyBytes,
-		"allow_private_targets":                limits.AllowPrivateTargets,
-		"allow_3xx_success":                    s.cfg.Allow3xxSuccess,
-		"supported_methods":                    []string{"GET", "POST", "PUT", "PATCH", "DELETE"},
-		"anonymous_max_active_tests":           quota.MaxActiveTests,
-		"anonymous_max_tests_per_hour":         quota.MaxTestsPerHour,
-		"anonymous_max_bulk_tests_per_hour":    quota.MaxBulkTestsHour,
-		"anonymous_max_bulk_items":             quota.MaxBulkItems,
-		"anonymous_max_requests_per_test":      limits.MaxRequests,
-		"anonymous_max_concurrency":            limits.MaxConcurrency,
-		"anonymous_max_test_duration_seconds":  limits.MaxTimeoutMs / 1000,
+		"max_requests":                        limits.MaxRequests,
+		"max_concurrency":                     limits.MaxConcurrency,
+		"default_timeout_ms":                  limits.DefaultTimeoutMs,
+		"max_timeout_ms":                      limits.MaxTimeoutMs,
+		"max_body_bytes":                      limits.MaxBodyBytes,
+		"allow_private_targets":               limits.AllowPrivateTargets,
+		"allow_3xx_success":                   s.cfg.Allow3xxSuccess,
+		"supported_methods":                   []string{"GET", "POST", "PUT", "PATCH", "DELETE"},
+		"anonymous_max_active_tests":          quota.MaxActiveTests,
+		"anonymous_max_tests_per_hour":        quota.MaxTestsPerHour,
+		"anonymous_max_bulk_tests_per_hour":   quota.MaxBulkTestsHour,
+		"anonymous_max_bulk_items":            quota.MaxBulkItems,
+		"anonymous_max_requests_per_test":     limits.MaxRequests,
+		"anonymous_max_concurrency":           limits.MaxConcurrency,
+		"anonymous_max_test_duration_seconds": limits.MaxTimeoutMs / 1000,
+		"global_max_active_tests":             quota.GlobalMaxActiveTests,
+		"disable_new_tests":                   s.cfg.DisableNewTests,
+		"disable_ai_analysis":                 s.cfg.DisableAIAnalysis,
 	})
 }
 
@@ -755,6 +781,10 @@ func (s *Server) ExecuteWorkspaceRequest(c *gin.Context) {
 }
 
 func (s *Server) ProxyAnalyze(c *gin.Context) {
+	if c.Request.Method == http.MethodPost && s.cfg != nil && s.cfg.DisableAIAnalysis {
+		writeAPIError(c, http.StatusServiceUnavailable, "AI_ANALYSIS_TEMPORARILY_DISABLED", "AI analysis is temporarily paused for maintenance. Existing test results remain available.")
+		return
+	}
 	sessionID, ok := sessionIDFromContext(c)
 	if !ok {
 		writeAPIError(c, http.StatusUnauthorized, "SESSION_REQUIRED", "Valid anonymous session is required")
@@ -850,7 +880,10 @@ func (s *Server) Ready(c *gin.Context) {
 	wg.Add(3)
 	go func() { defer wg.Done(); pgErr = db.HealthCheck(ctx, s.store.db) }()
 	go func() { defer wg.Done(); redisErr = s.cache.HealthCheck(ctx) }()
-	go func() { defer wg.Done(); kafkaErr = kafkautil.CheckReady(ctx, s.cfg.KafkaBrokers, s.cfg.KafkaJobsTopic) }()
+	go func() {
+		defer wg.Done()
+		kafkaErr = kafkautil.CheckReady(ctx, s.cfg.KafkaBrokers, s.cfg.KafkaJobsTopic)
+	}()
 	wg.Wait()
 
 	ready := pgErr == nil && kafkaErr == nil
