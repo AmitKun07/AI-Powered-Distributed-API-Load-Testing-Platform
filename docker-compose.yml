@@ -2,13 +2,13 @@ services:
   redis:
     image: redis:7.4-alpine
     container_name: loadtest_redis
-    command: ["redis-server", "--appendonly", "yes"]
+    command: [ "redis-server", "--appendonly", "yes" ]
     ports:
       - "6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: [ "CMD", "redis-cli", "ping" ]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -33,7 +33,7 @@ services:
       - postgres_data:/var/lib/postgresql/data
       - ./migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-admin} -d ${POSTGRES_DB:-loadtest}"]
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-admin} -d ${POSTGRES_DB:-loadtest}" ]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -52,7 +52,7 @@ services:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
     healthcheck:
-      test: ["CMD-SHELL", "cub zk-ready localhost:2181 5 >/dev/null 2>&1"]
+      test: [ "CMD-SHELL", "cub zk-ready localhost:2181 5 >/dev/null 2>&1" ]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -84,7 +84,7 @@ services:
       KAFKA_NUM_PARTITIONS: 4
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
     healthcheck:
-      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      test: [ "CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 >/dev/null 2>&1" ]
       interval: 10s
       timeout: 10s
       retries: 15
@@ -108,9 +108,9 @@ services:
       RUNNING_IN_DOCKER: "true"
       DOCKER_DB_HOST: postgres
       SERVER_PORT: "8080"
-      DATABASE_URL: ${DATABASE_URL:-postgres://admin:admin@postgres:5432/loadtest?sslmode=disable}
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
-      KAFKA_BROKERS: ${KAFKA_BROKERS:-kafka:9092}
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgres://${POSTGRES_USER:-admin}:${POSTGRES_PASSWORD:-admin}@postgres:5432/${POSTGRES_DB:-loadtest}?sslmode=disable}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379/0}
+      KAFKA_BROKERS: ${DOCKER_KAFKA_BROKERS:-kafka:9092}
       FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:5173,http://127.0.0.1:5173}
       AI_ANALYZER_URL: http://ai-analyzer:5000
       WORKER_CONCURRENCY_LIMIT: ${WORKER_CONCURRENCY_LIMIT:-200}
@@ -130,6 +130,11 @@ services:
       ANONYMOUS_MAX_TEST_DURATION_SECONDS: ${ANONYMOUS_MAX_TEST_DURATION_SECONDS:-60}
       ANONYMOUS_MAX_BULK_ITEMS: ${ANONYMOUS_MAX_BULK_ITEMS:-5}
       ANONYMOUS_RATE_LIMIT_PER_MIN: ${ANONYMOUS_RATE_LIMIT_PER_MIN:-30}
+      ANONYMOUS_SESSION_CREATE_RATE_PER_MIN: ${ANONYMOUS_SESSION_CREATE_RATE_PER_MIN:-10}
+      IP_RATE_LIMIT_PER_MIN: ${IP_RATE_LIMIT_PER_MIN:-60}
+      GLOBAL_MAX_ACTIVE_TESTS: ${GLOBAL_MAX_ACTIVE_TESTS:-10}
+      DISABLE_NEW_TESTS: ${DISABLE_NEW_TESTS:-false}
+      DISABLE_AI_ANALYSIS: ${DISABLE_AI_ANALYSIS:-false}
       GATEWAY_REPLICAS: ${GATEWAY_REPLICAS:-1}
       RATE_LIMIT_FAIL_CLOSED: ${RATE_LIMIT_FAIL_CLOSED:-false}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
@@ -143,7 +148,7 @@ services:
       kafka:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://localhost:8080/ready >/dev/null 2>&1"]
+      test: [ "CMD-SHELL", "wget -q -O - http://localhost:8080/ready >/dev/null 2>&1" ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -163,28 +168,12 @@ services:
       RUNNING_IN_DOCKER: "true"
       DOCKER_DB_HOST: postgres
       METRICS_PORT: "9090"
-      DATABASE_URL: ${DATABASE_URL:-postgres://admin:admin@postgres:5432/loadtest?sslmode=disable}
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
-      KAFKA_BROKERS: ${KAFKA_BROKERS:-kafka:9092}
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgres://${POSTGRES_USER:-admin}:${POSTGRES_PASSWORD:-admin}@postgres:5432/${POSTGRES_DB:-loadtest}?sslmode=disable}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379/0}
+      KAFKA_BROKERS: ${DOCKER_KAFKA_BROKERS:-kafka:9092}
       WORKER_CONCURRENCY_LIMIT: ${WORKER_CONCURRENCY_LIMIT:-200}
       ALLOW_PRIVATE_TARGETS: ${ALLOW_PRIVATE_TARGETS:-false}
       ALLOW_3XX_SUCCESS: ${ALLOW_3XX_SUCCESS:-false}
-      ANONYMOUS_SESSION_TTL_DAYS: ${ANONYMOUS_SESSION_TTL_DAYS:-30}
-      COOKIE_NAME: ${COOKIE_NAME:-anonymous_session}
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}
-      COOKIE_SAME_SITE: ${COOKIE_SAME_SITE:-lax}
-      ANONYMOUS_MAX_ACTIVE_TESTS: ${ANONYMOUS_MAX_ACTIVE_TESTS:-1}
-      ANONYMOUS_MAX_TESTS_PER_HOUR: ${ANONYMOUS_MAX_TESTS_PER_HOUR:-10}
-      ANONYMOUS_MAX_BULK_TESTS_PER_HOUR: ${ANONYMOUS_MAX_BULK_TESTS_PER_HOUR:-3}
-      ANONYMOUS_MAX_REQUESTS_PER_TEST: ${ANONYMOUS_MAX_REQUESTS_PER_TEST:-1000}
-      ANONYMOUS_MAX_CONCURRENCY: ${ANONYMOUS_MAX_CONCURRENCY:-10}
-      ANONYMOUS_MAX_TEST_DURATION_SECONDS: ${ANONYMOUS_MAX_TEST_DURATION_SECONDS:-60}
-      ANONYMOUS_MAX_BULK_ITEMS: ${ANONYMOUS_MAX_BULK_ITEMS:-5}
-      ANONYMOUS_RATE_LIMIT_PER_MIN: ${ANONYMOUS_RATE_LIMIT_PER_MIN:-30}
-      GATEWAY_REPLICAS: ${GATEWAY_REPLICAS:-1}
-      RATE_LIMIT_FAIL_CLOSED: ${RATE_LIMIT_FAIL_CLOSED:-false}
-      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
-      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     depends_on:
       postgres:
@@ -194,7 +183,7 @@ services:
       kafka:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://localhost:9090/ready >/dev/null 2>&1"]
+      test: [ "CMD-SHELL", "wget -q -O - http://localhost:9090/ready >/dev/null 2>&1" ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -215,9 +204,9 @@ services:
       RUNNING_IN_DOCKER: "true"
       DOCKER_DB_HOST: postgres
       METRICS_PORT: "9091"
-      DATABASE_URL: ${DATABASE_URL:-postgres://admin:admin@postgres:5432/loadtest?sslmode=disable}
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
-      KAFKA_BROKERS: ${KAFKA_BROKERS:-kafka:9092}
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgres://${POSTGRES_USER:-admin}:${POSTGRES_PASSWORD:-admin}@postgres:5432/${POSTGRES_DB:-loadtest}?sslmode=disable}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379/0}
+      KAFKA_BROKERS: ${DOCKER_KAFKA_BROKERS:-kafka:9092}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     depends_on:
       postgres:
@@ -227,7 +216,7 @@ services:
       kafka:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://localhost:9091/ready >/dev/null 2>&1"]
+      test: [ "CMD-SHELL", "wget -q -O - http://localhost:9091/ready >/dev/null 2>&1" ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -244,32 +233,47 @@ services:
       context: ./services/ai-analyzer
       dockerfile: Dockerfile
     container_name: loadtest_ai_analyzer
-    env_file:
-      - path: ./services/ai-analyzer/.env
-        required: false
+
     expose:
       - "5000"
+
     environment:
       RUNNING_IN_DOCKER: "true"
       DOCKER_DB_HOST: postgres
       PORT: "5000"
-      DATABASE_URL: ${DATABASE_URL:-postgres://admin:admin@postgres:5432/loadtest?sslmode=disable}
+
+      # Database
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgres://${POSTGRES_USER:-admin}:${POSTGRES_PASSWORD:-admin}@postgres:5432/${POSTGRES_DB:-loadtest}?sslmode=disable}
+
+      # Gemini AI
+      GEMINI_API_KEY: ${GEMINI_API_KEY:?GEMINI_API_KEY must be set in root .env}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
       GEMINI_FALLBACK_MODEL: ${GEMINI_FALLBACK_MODEL:-gemini-3.5-flash}
+
+      # Gateway → AI Analyzer authentication
       INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-}
+
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+
     depends_on:
       postgres:
         condition: service_healthy
+
     healthcheck:
-      test: ["CMD-SHELL", "node -e \"fetch('http://localhost:5000/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      test:
+        - CMD-SHELL
+        - node -e "fetch('http://localhost:5000/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
       interval: 15s
       timeout: 5s
       retries: 5
+
     restart: unless-stopped
+
     deploy:
       resources:
         limits:
           memory: 256M
+
     networks:
       - app-network
 

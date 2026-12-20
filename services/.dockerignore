@@ -1,0 +1,7 @@
+*.exe
+*.test
+*.log
+bin/
+.env
+.env.*
+ai-analyzer/node_modules

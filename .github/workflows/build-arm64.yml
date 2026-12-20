@@ -1,0 +1,79 @@
+name: Build and Publish ARM64 Images to GHCR
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ghcr.io/amitkun07/ai-powered-distributed-api-load-testing-platform
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gateway
+            context: ./services
+            dockerfile: ./services/api-gateway/Dockerfile
+            build_args: ""
+          - name: worker
+            context: ./services
+            dockerfile: ./services/load-tester/Dockerfile
+            build_args: ""
+          - name: metrics-processor
+            context: ./services
+            dockerfile: ./services/metrics-processor/Dockerfile
+            build_args: ""
+          - name: ai-analyzer
+            context: ./services/ai-analyzer
+            dockerfile: ./services/ai-analyzer/Dockerfile
+            build_args: ""
+          - name: frontend
+            context: ./client
+            dockerfile: ./client/Dockerfile
+            build_args: |
+              VITE_API_BASE_URL=
+              VITE_PUBLIC_SITE_URL=${{ vars.PUBLIC_SITE_URL || 'https://loadtest.example.com' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU for linux/arm64 emulation
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push linux/arm64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/arm64
+          push: true
+          build-args: ${{ matrix.build_args }}
+          tags: |
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.name }}:${{ github.sha }}
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.name }}:latest
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}

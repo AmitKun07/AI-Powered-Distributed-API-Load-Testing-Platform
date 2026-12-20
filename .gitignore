@@ -1,6 +1,11 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+!.env.production.example
+
 # Node
 node_modules/
-.env
 
 # Go
 bin/

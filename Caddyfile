@@ -1,0 +1,44 @@
+{
+	# ACME email for Let's Encrypt certificate notifications (configured via ACME_EMAIL env var)
+	email {$ACME_EMAIL}
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	# Reject oversized payloads early at the edge (1.5 MiB covers max 1 MiB body + JSON metadata)
+	request_body {
+		max_size 1536KB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Route API, health, and legacy gateway endpoints directly to Go API Gateway
+	@gateway path /api/* /health /ready /live /healthz /test /results
+	handle @gateway {
+		reverse_proxy gateway:8080 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 45s
+			}
+		}
+	}
+
+	# Route all other traffic to internal React/Nginx frontend container
+	handle {
+		reverse_proxy frontend:80 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+}
