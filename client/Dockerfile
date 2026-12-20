@@ -1,4 +1,4 @@
-FROM node:22-alpine AS builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS builder
 
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -6,7 +6,9 @@ RUN npm ci
 
 COPY . .
 ARG VITE_API_BASE_URL=
+ARG VITE_PUBLIC_SITE_URL=https://loadtest.example.com
 ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
+ENV VITE_PUBLIC_SITE_URL=${VITE_PUBLIC_SITE_URL}
 RUN npm run build
 
 FROM nginx:1.27-alpine

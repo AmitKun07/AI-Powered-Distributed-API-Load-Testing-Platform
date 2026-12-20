@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" fill="none">
+  <rect width="1200" height="630" fill="#0f0f11"/>
+  <rect x="28" y="28" width="1144" height="574" rx="20" fill="#141417" stroke="#27272a" stroke-width="2"/>
+  <g transform="translate(88, 96)">
+    <rect width="56" height="56" rx="12" fill="#1b1b1f" stroke="#2f2f35" stroke-width="2"/>
+    <path d="M10 31h7l5-14 7 21 5-12 4 5h8" stroke="#F4793A" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="46" cy="31" r="3" fill="#34d399"/>
+    <text x="76" y="38" fill="#f4f4f5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="30" font-weight="700">LOADTEST AI</text>
+  </g>
+  <text x="88" y="240" fill="#fafafa" font-family="system-ui, -apple-system, sans-serif" font-size="52" font-weight="700">Distributed API Load Testing</text>
+  <text x="88" y="302" fill="#a1a1aa" font-family="system-ui, -apple-system, sans-serif" font-size="26">Go concurrent workers · Kafka pipelines · PostgreSQL telemetry · Gemini AI insights</text>
+  <g transform="translate(88, 376)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+    <rect width="240" height="130" rx="12" fill="#18181b" stroke="#27272a"/>
+    <text x="22" y="38" fill="#71717a" font-size="15">THROUGHPUT</text>
+    <text x="22" y="88" fill="#F4793A" font-size="34" font-weight="700">RPS</text>
+    <rect x="266" width="240" height="130" rx="12" fill="#18181b" stroke="#27272a"/>
+    <text x="288" y="38" fill="#71717a" font-size="15">PERCENTILES</text>
+    <text x="288" y="88" fill="#38bdf8" font-size="34" font-weight="700">P50 / P95 / P99</text>
+    <rect x="532" width="240" height="130" rx="12" fill="#18181b" stroke="#27272a"/>
+    <text x="554" y="38" fill="#71717a" font-size="15">BATCH SUITES</text>
+    <text x="554" y="88" fill="#34d399" font-size="34" font-weight="700">BULK RUNS</text>
+    <rect x="798" width="226" height="130" rx="12" fill="#18181b" stroke="#27272a"/>
+    <text x="820" y="38" fill="#71717a" font-size="15">PRIVACY</text>
+    <text x="820" y="88" fill="#e4e4e7" font-size="34" font-weight="700">NO SIGNUP</text>
+  </g>
+</svg>

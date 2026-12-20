@@ -10,7 +10,7 @@ export default function NotFound() {
         <div className="text-4xl font-bold text-[#F4793A]">404</div>
         <h1 className="mt-2 text-lg font-semibold text-zinc-100">Page Not Found</h1>
         <p className="mt-1 text-xs text-zinc-500">
-          The requested route does not exist in LoadLab.
+          The requested route does not exist in LoadTest AI.
         </p>
         <button
           type="button"

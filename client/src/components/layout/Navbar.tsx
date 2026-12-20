@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, ArrowRight, Menu, Search, Settings, Activity } from "lucide-react";
+import { ArrowLeft, ArrowRight, Menu, Search, Settings } from "lucide-react";
 
 type NavbarProps = {
   onToggleSidebar?: () => void;
@@ -54,7 +54,7 @@ export default function NavBar({ onToggleSidebar }: NavbarProps) {
         onClick={() => navigate("/")}
         className="ml-1 flex shrink-0 items-center gap-2 text-left"
       >
-        <Activity className="h-4 w-4 text-[#F4793A]" />
+        <img src="/favicon.svg" alt="LoadTest AI" className="h-5 w-5 rounded" />
         <span className="text-[13px] font-bold tracking-wide text-zinc-100">
           LOADTEST AI
         </span>
